@@ -73,6 +73,9 @@ fn build_options(cfg: &MqttConfig) -> MqttOptions {
     };
     let mut opts = MqttOptions::new("hearthwise", host, port);
     opts.set_keep_alive(Duration::from_secs(30));
+    // HA publishes full-state payloads that exceed the 10 KiB default
+    // incoming limit (observed 99657 bytes) — raise both limits.
+    opts.set_max_packet_size(2 * 1024 * 1024, 2 * 1024 * 1024);
     opts.set_clean_session(false);
         if let Some(u) = &cfg.username {
         if let Some(p) = &cfg.password {
