@@ -30,7 +30,7 @@ use homecore_hap::{
     MdnsAdvertiser, NullAdvertiser, PairingStore,
 };
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::entities::{Entity, Entities, StateChange};
