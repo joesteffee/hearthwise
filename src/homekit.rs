@@ -185,7 +185,9 @@ pub async fn start_homekit(
     .await
     .context("start_server")?;
 
-    // Mirror registry state changes into the bridge.
+    // Mirror registry state changes into the bridge. Only entities we could
+    // actually register at startup are worth mirroring — logging every skip
+    // would flood logs on every state update.
     let task_entities = entities.clone();
     let task_config = config.clone();
     let task_bridge = bridge.clone();
@@ -198,8 +200,9 @@ pub async fn start_homekit(
                     if !task_config.homekit_exposes(&entity.id) { continue; }
                     let Some(homecore_id) = EntityId::new(entity.id.as_str()).ok() else { continue; };
                     let state = state_for_entity(&entity);
-                    if let Err(e2) = task_bridge.update_accessory(&homecore_id, &state) {
-                        warn!("homekit: update_accessory for {} failed: {:?}", change.entity_id, e2);
+                    // Best-effort: skip entities that were never registered.
+                    if task_bridge.update_accessory(&homecore_id, &state).is_err() {
+                        debug!("homekit: update_accessory skipped for {}", change.entity_id);
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
