@@ -1,0 +1,68 @@
+# Hearthwise configuration.
+# All values shown are examples; copy to hearthwise.yaml and adjust.
+# Secrets: never embed values here. Use vault://<item-id> refs — resolved at startup.
+
+# Listen address for the HTTP API (and Alexa/MCP endpoints).
+listen_addr: 0.0.0.0:3000
+
+# Directory for the SQLite history database. Mount a persistent volume at /data.
+data_dir: /data
+
+# Comma-separated pairs of bearer tokens accepted by the API:
+#   "local"  ->  dev/local tokens (LAN only, 127.0.0.1 or *.int.somewhat.me)
+#   "agents" ->  tokens for automated consumers (MCP clients, agents)
+api_tokens:
+  local: "vault://local-api-token"
+  agents: "vault://agent-api-token"
+
+# MQTT broker (zwavejs2mqtt publishes state under the "homeassistant" prefix).
+# Reuse the same broker as HA so both can run side-by-side.
+mqtt:
+  broker: mqtt.int.somewhat.me:1883
+  # No auth for this house network (spants/mqtt). Keep this empty.
+  username: ""
+  password: ""
+  # Optional: relay published state back to the broker for HA compatibility.
+  relay_to_broker: true
+
+# Traefik / HTTPS
+public_url: https://hearthwise.int.somewhat.me
+
+# HomeKit
+homekit:
+  enabled: true
+  service_name: "Hearthwise"
+  host: 0.0.0.0
+  port: 51826
+  # Which hearthwise entities are exposed to HomeKit. Prefix "all" or explicit list.
+  expose:
+    - "switch.*"
+
+# Alexa custom skill (HTTP endpoint; no credentials here — skill config lives in the Alexa portal)
+alexa:
+  enabled: true
+  host: 0.0.0.0
+  port: 3001
+
+# MCP server (streamable HTTP), same listen addr as the API.
+mcp:
+  enabled: true
+  path: /mcp
+
+# Automations
+automations:
+  enabled: true
+  file: /etc/hearthwise/automations.yaml
+  # Migrate HA automations.yaml into the hearthwise subset automatically?
+  auto_migrate: false
+
+# History retention
+history:
+  raw_days: 13
+  rollup_days: 1825
+
+# Modules
+modules:
+  power: true
+  solar: true
+  envoy: true

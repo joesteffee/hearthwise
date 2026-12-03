@@ -1,0 +1,228 @@
+//! Apple HomeKit accessory server (via homecore-hap).
+//!
+//! This wires the entities registry into a real HAP TCP listener. We expose
+//! each entity config.homekit.expose allows ("all" or prefix glob) as a
+//! HomeKit accessory. Pairing is via the persisted pairing store; on first
+//! start a setup code is generated and logged once so you can pair with the
+//! Home app.
+//!
+//! Honest limitations:
+//! - The bridge publishes state; HAP read/write is delegated to
+//!   homecore-hap's server. Write-through (Home app → entity) is NOT wired
+//!   by this module — state in the bridge mirrors the registry, and
+//!   registry updates drive characteristic re-emissions.
+//! - mDNS advertising requires a LAN IP. If homekit.host is not an explicit
+//!   LAN address (e.g. the default 0.0.0.0), mDNS is skipped with a warning
+//!   and the service is only reachable at the bind address.
+//! - Pairing crypto is delegated to homecore-hap's PairingStore (SECPairing
+//!   flow) — it is not hand-rolled here.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use homecore::entity::{EntityId, State};
+use homecore::event::Context as HomeCoreContext;
+use homecore_hap::{
+    start_server, HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsSdAdvertiser,
+    MdnsAdvertiser, NullAdvertiser, PairingStore,
+};
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+
+use crate::config::Config;
+use crate::entities::{Entity, Entities, StateChange};
+
+pub struct HomeKitHandle {
+    pub server: HapServerHandle,
+    pub setup_code: Option<String>,
+    pub registered: usize,
+}
+
+/// Resolve the LAN address to advertise for mDNS. Returns None when the
+/// bind host is a wildcard/loopback or unparseable — caller skips mDNS.
+fn advertise_ip(host: &str) -> Option<IpAddr> {
+    let ip: IpAddr = host.parse().ok()?;
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    Some(ip)
+}
+
+fn hostname_for(service_name: &str) -> String {
+    let mut s = String::new();
+    for c in service_name.chars().flat_map(|c| c.to_lowercase()) {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            s.push(c);
+        } else {
+            s.push('-');
+        }
+    }
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() { "hearthwise".to_string() } else { s }
+}
+
+fn state_for_entity(e: &Entity) -> State {
+    let mut attrs = e.attributes.clone();
+    if let Some(obj) = attrs.as_object_mut() {
+        obj.insert(
+            "unit".into(),
+            serde_json::Value::String(e.unit.clone().unwrap_or_default()),
+        );
+    }
+    State::new(
+        EntityId::new(e.id.as_str()).unwrap_or_else(|_| {
+            EntityId::new("sensor.unknown").expect("fallback id is valid")
+        }),
+        e.state.to_string(),
+        attrs,
+        HomeCoreContext::new(),
+    )
+}
+
+/// Build and start the HomeKit accessory server.
+///
+/// Returns a handle owning the server task. Dropping the handle aborts it.
+pub async fn start_homekit(
+    config: &Config,
+    entities: Arc<Entities>,
+    state_tx: broadcast::Sender<StateChange>,
+) -> Result<HomeKitHandle> {
+    let bind_host = if config.homekit.host.is_empty() { "0.0.0.0" } else { &config.homekit.host };
+    let port = config.homekit.port;
+    let bind_addr: SocketAddr = format!("{bind_host}:{port}")
+        .parse()
+        .with_context(|| format!("invalid homekit bind address {bind_host}:{port}"))?;
+
+    let pairing_path: PathBuf = config.data_dir.join("homekit/pairings.json");
+    if let Some(parent) = pairing_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating homekit pairing dir {}", parent.display()))?;
+    }
+
+    let provisioning = PairingStore::load_or_create(&pairing_path)
+        .with_context(|| format!("loading/creating pairing store at {}", pairing_path.display()))?;
+
+    // First-run provisioning: the setup code is printed ONCE and never
+    // persisted in the store.
+    let setup_code = provisioning.setup_code.as_ref().map(|c| c.expose().to_string());
+    if let Some(code) = &setup_code {
+        info!(
+            "homekit: first-time provisioning. Setup code (printed ONCE; never stored): {}",
+            code
+        );
+        info!("homekit: device id {}", provisioning.store.accessory_id().unwrap_or_default());
+    }
+
+    let accessory_id = provisioning
+        .store
+        .accessory_id()
+        .context("accessory_id from pairing store")?;
+
+    let record = HapServiceRecord::bridge(&config.homekit.service_name, port, &accessory_id);
+
+    // mDNS advertiser: only when host is an explicit LAN address.
+    let advertise_ip = advertise_ip(&config.homekit.host);
+    let advertiser_dyn: Arc<dyn MdnsAdvertiser> = match advertise_ip {
+        Some(ip) => {
+            let hostname = hostname_for(&config.homekit.service_name);
+            match MdnsSdAdvertiser::new(&hostname, ip) {
+                Ok(advertiser) => {
+                    info!("homekit: mDNS advertise {hostname} at {ip}:{port}");
+                    Arc::new(advertiser) as Arc<dyn MdnsAdvertiser>
+                }
+                Err(e) => {
+                    warn!("homekit: mDNS advertiser failed ({e:?}); continuing without mDNS");
+                    Arc::new(NullAdvertiser) as Arc<dyn MdnsAdvertiser>
+                }
+            }
+        }
+        None => {
+            info!("homekit: mDNS skipped (host {bind_host:?} is wildcard/loopback; set homekit.host to a LAN IP to enable)");
+            Arc::new(NullAdvertiser) as Arc<dyn MdnsAdvertiser>
+        }
+    };
+
+    let bridge = HapBridge::with_advertiser(record, advertiser_dyn.clone());
+
+    // Register exposed entities that validate + map. Unmappable entities
+    // are skipped honestly.
+    let mut registered = 0usize;
+    let mut skipped = 0usize;
+    for e in entities.list() {
+        if !config.homekit_exposes(&e.id) { continue; }
+        let Some(homecore_id) = EntityId::new(e.id.as_str()).ok() else {
+            warn!("homekit: skipping {:?}: EntityId validator rejected", e.id);
+            skipped += 1;
+            continue;
+        };
+        let state = state_for_entity(&e);
+        match bridge.add_accessory(&homecore_id, &state) {
+            Ok(()) => registered += 1,
+            Err(e2) => {
+                warn!("homekit: skipping entity {} ({:?})", e.id, e2);
+                skipped += 1;
+            }
+        }
+    }
+    info!("homekit: registered {registered} accessories ({skipped} skipped)");
+
+    let server = start_server(
+        HapServerConfig {
+            bind_addr,
+            max_connections: 32,
+            max_header_bytes: 16384,
+            max_body_bytes: 65536,
+            request_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
+        },
+        bridge.clone(),
+        Arc::new(provisioning.store),
+        advertiser_dyn.clone(),
+    )
+    .await
+    .context("start_server")?;
+
+    // Mirror registry state changes into the bridge.
+    let task_entities = entities.clone();
+    let task_config = config.clone();
+    let task_bridge = bridge.clone();
+    let mut changed_rx = state_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match changed_rx.recv().await {
+                Ok(change) => {
+                    let Some(entity) = task_entities.get(&change.entity_id) else { continue; };
+                    if !task_config.homekit_exposes(&entity.id) { continue; }
+                    let Some(homecore_id) = EntityId::new(entity.id.as_str()).ok() else { continue; };
+                    let state = state_for_entity(&entity);
+                    if let Err(e2) = task_bridge.update_accessory(&homecore_id, &state) {
+                        warn!("homekit: update_accessory for {} failed: {:?}", change.entity_id, e2);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("homekit: state-change receiver lagged ({n} events dropped)");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    info!("homekit: state-change subscriber ended");
+                    break;
+                }
+            }
+        }
+    });
+
+    info!("homekit: accessory server listening on {bind_addr} (registered {registered} accessories)");
+
+    Ok(HomeKitHandle { server, setup_code, registered })
+}
+
+/// Minimal honest signal for the caller — a placeholder dropped handle.
+pub struct HomeKitHandleGuard(pub HomeKitHandle);
+
+impl std::fmt::Debug for HomeKitHandleGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HomeKitHandleGuard(registered={})", self.0.registered)
+    }
+}

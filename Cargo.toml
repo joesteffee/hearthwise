@@ -1,0 +1,36 @@
+[package]
+name = "hearthwise"
+version = "0.1.0"
+edition = "2021"
+description = "Rust home-automation controller for the Hearthwise house network (z-wave via zwavejs2mqtt, HomeKit + Alexa + MCP)"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["json", "tokio", "macros"] }
+tokio = { version = "1.54.1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yml = "0.0.12"
+anyhow = "1.0.105"
+thiserror = "2"
+serde_json = "1"
+rumqttc = "0.25.1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rmcp = { version = "3.12.0", features = ["server", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+time = { version = "0.3", features = ["formatting", "macros", "serde"] }
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+secrecy = "0.8"
+futures-util = "0.3"
+homecore = "0.1.0-alpha.0"
+homecore-hap = { version = "0.1.0-alpha.0", features = ["hap-server"] }
+tokio-stream = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,236 @@
+//! Integration test: sample automations.yaml parsing, Entities::Set through an
+//! in-memory MQTT stub, and the HA migration path on a fixture.
+//!
+//! Runs without a real MQTT broker or vault: the publisher stub is an
+//! in-memory recorder, and the HA fixture is written to a unique temp dir.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use hearthwise::automations::{load_automations, migrate_ha_file};
+use hearthwise::entities::{
+    CommandPublisher, Entity, EntityError, EntityPlatform, EntityState, Entities,
+};
+
+// ---------------------------------------------------------------------------
+// temp dir helper
+// ---------------------------------------------------------------------------
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "hearthwise-itest-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: parse a sample automations.yaml
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parses_sample_automations_yaml() {
+    let dir = unique_temp_dir("parse");
+    let path = dir.join("automations.yaml");
+    std::fs::write(
+        &path,
+        r#"
+- name: Door monitor
+  enabled: true
+  trigger:
+    type: state_change
+    entity_id: binary_sensor.front_door
+    to: "on"
+  action:
+    - type: log
+      message: "Front door opened"
+- name: Morning light
+  enabled: true
+  trigger:
+    type: time
+    at: "08:30"
+  action:
+    - type: set_entity
+      entity_id: light.morning
+      value: "on"
+"#,
+    )
+    .unwrap();
+
+    let automations = load_automations(&path).expect("sample yaml must parse");
+    assert_eq!(automations.len(), 2);
+
+    let door = &automations[0];
+    assert_eq!(door.name, "Door monitor");
+    assert!(matches!(
+        &door.trigger,
+        hearthwise::automations::Trigger::StateChange { entity_id, to: Some(to) }
+            if entity_id == "binary_sensor.front_door" && to == "on"
+    ));
+    assert!(matches!(
+        &door.action[0],
+        hearthwise::automations::Action::Log { message } if message == "Front door opened"
+    ));
+
+    let morning = &automations[1];
+    assert!(matches!(
+        &morning.trigger,
+        hearthwise::automations::Trigger::Time { at } if at == "08:30"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Entities::Set through an in-memory MQTT stub (NOT a real broker)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RecordingPublisher {
+    calls: Mutex<Vec<(String, String, Option<String>)>>,
+}
+
+impl CommandPublisher for RecordingPublisher {
+    fn publish_command(&self, entity_id: &str, value: &str, topic_path: Option<&str>) {
+        self.calls.lock().unwrap().push((
+            entity_id.to_string(),
+            value.to_string(),
+            topic_path.map(|t| t.to_string()),
+        ));
+    }
+}
+
+#[test]
+fn set_entity_through_in_memory_mqtt_stub() {
+    let registry = Entities::new();
+    let publisher = Arc::new(RecordingPublisher::default());
+
+    registry.set_publisher(publisher.clone());
+
+    // Subscribe before Set so we can observe the state-change broadcast.
+    let mut changes = registry.subscribe();
+
+    let entity = Entity::new(
+        "sensor.front_door",
+        "Front Door",
+        EntityPlatform::Mqtt,
+    );
+    registry.upsert(entity);
+
+    let updated = registry
+        .set("sensor.front_door", "on")
+        .expect("set on a known entity must succeed");
+
+    assert_eq!(updated.state, EntityState::On);
+    assert_eq!(
+        updated.attributes.get("raw").and_then(|v| v.as_str()),
+        Some("on")
+    );
+
+    // The in-memory "MQTT" publisher was called with the value and topic path.
+    let calls = publisher.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "sensor.front_door");
+    assert_eq!(calls[0].1, "on");
+
+    // A state-change event was broadcast.
+    let change = changes.try_recv().expect("a StateChange must be broadcast");
+    assert_eq!(change.entity_id, "sensor.front_door");
+    assert_eq!(change.old, EntityState::Unknown);
+    assert_eq!(change.new, EntityState::On);
+    assert_eq!(change.value, "on");
+}
+
+#[test]
+fn set_unknown_entity_is_an_error_not_a_panic() {
+    let registry = Entities::new();
+    let err = registry.set("sensor.does_not_exist", "on").unwrap_err();
+    assert!(matches!(err, EntityError::UnknownEntity(id) if id == "sensor.does_not_exist"));
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: HA migration path on a fixture — counts, report, subset YAML
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migration_produces_report_on_fixture() {
+    let dir = unique_temp_dir("migrate");
+    let source = dir.join("automations.yaml");
+    std::fs::write(
+        &source,
+        r#"
+- alias: "Front door"
+  trigger:
+    - platform: state
+      entity_id: binary_sensor.front_door
+      to: "on"
+  action:
+    - service: switch.turn_on
+      target:
+        entity_id: switch.front_lamp
+- alias: "Delayed"
+  trigger:
+    - platform: time
+      at: "03:00"
+  action:
+    - service: delay
+      delay: 10
+- alias: "Unknown"
+  trigger:
+    - platform: sunrise
+      at: "sunrise"
+  action:
+    - service: delay
+      delay: 10
+"#,
+    )
+    .unwrap();
+
+    let report = migrate_ha_file(&source, &dir, "automations.yaml").expect("migration must not fail");
+
+    // Front door migrates cleanly; Delayed migrates but needs manual review
+    // (delay action unsupported); Unknown has no supported trigger → dropped.
+    assert_eq!(report.migrated.len(), 2);
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.manual_review.len(), 1);
+
+    let migrated_names: Vec<&str> = report.migrated.iter().map(|m| m.name.as_str()).collect();
+    assert!(migrated_names.contains(&"Front door"));
+    assert!(migrated_names.contains(&"Delayed"));
+
+    let dropped = &report.dropped[0];
+    assert_eq!(dropped.name, "Unknown");
+    assert!(!dropped.reason.is_empty());
+
+    // Both output files were written.
+    let migrated_path = dir.join("automations.migrated.yaml");
+    let report_path = dir.join("automations.migration-report.md");
+    assert!(migrated_path.exists(), "migrated subset YAML must exist");
+    assert!(report_path.exists(), "migration report must exist");
+
+    let migrated_text = std::fs::read_to_string(&migrated_path).unwrap();
+    assert!(migrated_text.contains("Front door"));
+    assert!(migrated_text.contains("Delayed"));
+
+    let report_text = std::fs::read_to_string(&report_path).unwrap();
+    assert!(report_text.contains("Front door"));
+    assert!(report_text.contains("Unknown"));
+
+    // The migrated subset still parses, with the supported triggers intact.
+    let reloaded = load_automations(&migrated_path).expect("migrated YAML must re-parse");
+    assert_eq!(reloaded.len(), 2);
+    let front = reloaded.iter().find(|a| a.name == "Front door").unwrap();
+    assert!(matches!(
+        &front.trigger,
+        hearthwise::automations::Trigger::StateChange { entity_id, to: Some(to) }
+            if entity_id == "binary_sensor.front_door" && to == "on"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

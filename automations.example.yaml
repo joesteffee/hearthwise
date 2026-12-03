@@ -1,0 +1,26 @@
+# Example automations in the hearthwise subset.
+# Triggers: state_change | time | command
+# Conditions: state_eq | state_neq | present | enabled
+# Actions: notify | set_entity | log
+
+- name: Door opens announces on Alexa
+  trigger:
+    type: state_change
+    entity_id: binary_sensor.front_door
+    to: "on"
+  condition:
+    - type: present
+      entity_id_pattern: "binary_sensor.*"
+  action:
+    type: notify
+    channel: alexa
+    message: "Front door opened"
+
+- name: Stairs light on 3am
+  trigger:
+    type: time
+    at: "03:00"
+  action:
+    type: set_entity
+    entity_id: light.stairs
+    value: "off"
