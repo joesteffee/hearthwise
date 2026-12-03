@@ -12,4 +12,4 @@ RUN apt-get update \
 COPY --from=build /src/target/release/hearthwise /usr/local/bin/hearthwise
 EXPOSE 3000 3001 51826
 VOLUME /data
-CMD ["hearthwise", "--config", "/etc/hearthwise/hearthwise.yaml"]
+CMD ["hearthwise", "serve", "--config", "/etc/hearthwise/hearthwise.yaml"]
