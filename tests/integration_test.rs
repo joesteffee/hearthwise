@@ -139,6 +139,10 @@ fn set_entity_through_in_memory_mqtt_stub() {
     assert_eq!(calls[0].0, "sensor.front_door");
     assert_eq!(calls[0].1, "on");
 
+    // First observation broadcasts a state change too.
+    let upsert_change = changes.try_recv().expect("an upsert StateChange must be broadcast");
+    assert_eq!(upsert_change.entity_id, "sensor.front_door");
+
     // A state-change event was broadcast.
     let change = changes.try_recv().expect("a StateChange must be broadcast");
     assert_eq!(change.entity_id, "sensor.front_door");

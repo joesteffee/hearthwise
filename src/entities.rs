@@ -159,11 +159,16 @@ impl Entities {
         let mut old_state = EntityState::Unknown;
         {
             let mut map = self.inner.lock().unwrap();
-            if let Some(prev) = map.get(&entity.id) {
-                old_state = prev.state;
-                changed = prev.state != entity.state
-                    || prev.attributes != entity.attributes
-                    || prev.unit != entity.unit;
+            match map.get(&entity.id) {
+                Some(prev) => {
+                    old_state = prev.state;
+                    changed = prev.state != entity.state
+                        || prev.attributes != entity.attributes
+                        || prev.unit != entity.unit;
+                }
+                // First observation of this entity — always broadcast so
+                // subscribers (e.g. the HomeKit mirror) can register it.
+                None => changed = true,
             }
             map.insert(entity.id.clone(), entity.clone());
         }
