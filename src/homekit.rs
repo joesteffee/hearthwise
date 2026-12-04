@@ -183,6 +183,7 @@ pub async fn start_homekit(
     // are skipped honestly.
     let mut registered = 0usize;
     let mut skipped = 0usize;
+    let mut registered_ids = std::collections::HashSet::new();
     for e in entities.list() {
         if !config.homekit_exposes(&e.id) { continue; }
         let Some(homecore_id) = EntityId::new(e.id.as_str()).ok() else {
@@ -192,7 +193,10 @@ pub async fn start_homekit(
         };
         let state = state_for_entity(&e);
         match bridge.add_accessory(&homecore_id, &state) {
-            Ok(()) => registered += 1,
+            Ok(()) => {
+                registered += 1;
+                registered_ids.insert(e.id.clone());
+            }
             Err(e2) => {
                 // Expected for unmappable domains (e.g. W/kWh/hPa sensors,
                 // alarm/notification channels) — debug-level, as these are
@@ -228,6 +232,7 @@ pub async fn start_homekit(
     let task_bridge = bridge.clone();
     let mut changed_rx = state_tx.subscribe();
     tokio::spawn(async move {
+        let mut registered_ids = registered_ids;
         loop {
             match changed_rx.recv().await {
                 Ok(change) => {
@@ -235,9 +240,22 @@ pub async fn start_homekit(
                     if !task_config.homekit_exposes(&entity.id) { continue; }
                     let Some(homecore_id) = EntityId::new(entity.id.as_str()).ok() else { continue; };
                     let state = state_for_entity(&entity);
-                    // Best-effort: skip entities that were never registered.
-                    if task_bridge.update_accessory(&homecore_id, &state).is_err() {
-                        debug!("homekit: update_accessory skipped for {}", change.entity_id);
+                    if registered_ids.contains(&entity.id) {
+                        // Already registered at startup or earlier — mirror.
+                        if task_bridge.update_accessory(&homecore_id, &state).is_err() {
+                            debug!("homekit: update_accessory skipped for {}", change.entity_id);
+                        }
+                        continue;
+                    }
+                    // New entity arrived (e.g. MQTT upsert) — try to register it.
+                    match task_bridge.add_accessory(&homecore_id, &state) {
+                        Ok(()) => {
+                            registered_ids.insert(entity.id.clone());
+                            info!("homekit: registered {:?}", entity.id);
+                        }
+                        Err(_) => {
+                            debug!("homekit: late-registration skipped for {}", entity.id);
+                        }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
