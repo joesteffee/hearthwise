@@ -33,7 +33,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::entities::{Entity, Entities, StateChange};
+use crate::entities::{Entity, EntityState, Entities, StateChange};
 
 pub struct HomeKitHandle {
     pub server: HapServerHandle,
@@ -66,17 +66,49 @@ fn hostname_for(service_name: &str) -> String {
 
 fn state_for_entity(e: &Entity) -> State {
     let mut attrs = e.attributes.clone();
-    if let Some(obj) = attrs.as_object_mut() {
-        obj.insert(
-            "unit".into(),
-            serde_json::Value::String(e.unit.clone().unwrap_or_default()),
-        );
+    // homecore-hap's mapper reads `unit_of_measurement` (not `unit`).
+    let has_uom = attrs
+        .get("unit_of_measurement")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    if !has_uom {
+        if let Some(u) = e.unit.as_deref() {
+            if let Some(obj) = attrs.as_object_mut() {
+                obj.insert("unit_of_measurement".into(), serde_json::Value::String(u.to_string()));
+            }
+        }
     }
+    let domain = e.id.split('.').next().unwrap_or("sensor");
+    let state_str = match domain {
+        // Sensors: the mapper parses the state string as f64 (temperature /
+        // humidity sensor values), so emit the numeric value, not the state.
+        "sensor" => e
+            .numeric_value()
+            .map(|n| {
+                let s = format!("{n:.6}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string();
+                if s.is_empty() { "0".to_string() } else { s }
+            })
+            .unwrap_or_else(|| e.state.to_string()),
+        // Covers map to HAP Door via "open"/"closed" strings.
+        "cover" => {
+            if e.state == EntityState::On { "open" } else { "closed" }.to_string()
+        }
+        // Locks map to HAP Lock via "unlocked"/"locked" strings.
+        "lock" => {
+            if e.state == EntityState::On { "unlocked" } else { "locked" }.to_string()
+        }
+        // On/off domains: the mapper switches on state == "on".
+        _ => e.state.to_string(),
+    };
     State::new(
         EntityId::new(e.id.as_str()).unwrap_or_else(|_| {
             EntityId::new("sensor.unknown").expect("fallback id is valid")
         }),
-        e.state.to_string(),
+        state_str,
         attrs,
         HomeCoreContext::new(),
     )
@@ -154,7 +186,7 @@ pub async fn start_homekit(
     for e in entities.list() {
         if !config.homekit_exposes(&e.id) { continue; }
         let Some(homecore_id) = EntityId::new(e.id.as_str()).ok() else {
-            warn!("homekit: skipping {:?}: EntityId validator rejected", e.id);
+            debug!("homekit: skipping {:?}: EntityId validator rejected", e.id);
             skipped += 1;
             continue;
         };
@@ -162,7 +194,10 @@ pub async fn start_homekit(
         match bridge.add_accessory(&homecore_id, &state) {
             Ok(()) => registered += 1,
             Err(e2) => {
-                warn!("homekit: skipping entity {} ({:?})", e.id, e2);
+                // Expected for unmappable domains (e.g. W/kWh/hPa sensors,
+                // alarm/notification channels) — debug-level, as these are
+                // normal skips, not errors.
+                debug!("homekit: skipping entity {} ({:?})", e.id, e2);
                 skipped += 1;
             }
         }

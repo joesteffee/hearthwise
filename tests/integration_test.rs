@@ -234,3 +234,41 @@ fn migration_produces_report_on_fixture() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// -------------------------------------------------------------------------------
+// Test 5: zwavejs2mqtt topic parsing (new + old shapes)
+// -------------------------------------------------------------------------------
+
+use hearthwise::mqtt::{entity_from_topic, parse_topic};
+
+#[test]
+fn parses_new_shape_topic_json_payload_into_sensor_entity() {
+    let topic = "homeassistant/Garage/Power_Meter/50/0/value/66049";
+    let parsed = parse_topic(topic, "homeassistant").expect("topic must parse");
+    assert!(!parsed.is_old);
+    let payload = r#"{"time": 1767049277533, "value": 2493.416, "nodeName": "Power Meter", "nodeLocation": "Garage"}"#;
+    let entity = entity_from_topic(&parsed, payload, topic);
+    assert_eq!(entity.id, "sensor.garage_power_meter_50_value_66049");
+    assert_eq!(entity.attributes.get("nodeName").and_then(|v| v.as_str()), Some("Power Meter"));
+    assert_eq!(entity.attributes.get("nodeLocation").and_then(|v| v.as_str()), Some("Garage"));
+    assert_eq!(entity.unit.as_deref(), Some("W"));
+    assert_eq!(entity.attributes.get("device_class").and_then(|v| v.as_str()), Some("power"));
+    assert_eq!(entity.numeric_value(), Some(2493.416));
+    // The tuple shape used to land in the old "currentValue" switch path.
+    assert_eq!(entity.state, EntityState::Unknown);
+}
+
+#[test]
+fn old_shape_topic_parses_unchanged() {
+    // Old shape: homeassistant/<node>/<node>/<channel_id>/<value_id>/currentValue
+    let topic = "homeassistant/man_cave/man_cave/38/0/currentValue";
+    let parsed = parse_topic(topic, "homeassistant").expect("topic must parse");
+    assert!(parsed.is_old);
+    assert_eq!(parsed.node_name, "man_cave");
+    assert_eq!(parsed.value_id, Some(0));
+    assert_eq!(parsed.channel_id, 38);
+    let entity = entity_from_topic(&parsed, "1", topic);
+    assert_eq!(entity.id, "switch.man_cave");
+    assert_eq!(entity.unit, None);
+    assert_eq!(entity.state, EntityState::On);
+}

@@ -1,26 +1,29 @@
 //! MQTT worker: subscribes `<prefix>/#`, updates the entities registry on every
-//! currentValue message, and re-publishes commands issued via `Entities::set`
+//! message, and re-publishes commands issued via `Entities::set`
 //! (targetValue/set under the same prefix path).
 //!
-//! State is also relayed back to the broker (same prefix) so the HA side and
-//! other subscribers keep seeing a fresh mirror. We never crash the process on
-//! network errors: every event loop error is logged and the loop continues.
+//! Two topic shapes are accepted:
+//! - Old: `<prefix>/<node>/<node>/<channel_id>/<value_id>/currentValue`
+//!   (or a single-part node variant). Parsed as before; payload-driven
+//!   switch/sensor classification, `<kind>.<node>` entity ids.
+//! - New: `<prefix>/<nodeLocation>/<nodeName>/<channel_id>/<endpoint>/<property>`
+//!   or `<prefix>/<nodeLocation>/<nodeName>/<channel_id>/<endpoint>/<property>/<propertyKey>`
+//!   (each may omit the location for single-part nodes).
 //!
-//! Honest gap: the topic structure `homeassistant/<node>/<node>/<channel_id>/<value_id>/<value>/currentValue`
-//! does not encode the entity type, so switch vs sensor classification is a
-//! documented heuristic: payloads "on"/"off" (case-insensitive) or "1"/"0"
-//! classify as switches, everything else is a sensor.
+//! Payloads are JSON `{"time": <ms>, "value": <number|bool|string>,
+//! "nodeName": "...", "nodeLocation": "..."}`, or plain text for older paths.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use rumqttc::{AsyncClient, Event, MqttOptions, QoS};
 use secrecy::ExposeSecret;
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::entities::{CommandPublisher, Entity, EntityPlatform, EntityState, Entities, StateChange};
 use crate::config::MqttConfig;
+use crate::entities::{CommandPublisher, Entity, EntityPlatform, EntityState, Entities, StateChange};
 
 /// A single command to publish to the broker (set or relay).
 #[derive(Debug, Clone)]
@@ -45,11 +48,15 @@ impl MqttCommandPublisher {
 impl CommandPublisher for MqttCommandPublisher {
     fn publish_command(&self, _entity_id: &str, value: &str, topic_path: Option<&str>) {
         let Some(path) = topic_path else {
-            warn!("command for entity without a currentValue topic path; not published");
+            warn!("command for entity without a topic path; not published");
             return;
         };
+        // Only old-shape paths end with /currentValue and get a sibling
+        // targetValue/set path. Publishing to a new-shape property path would
+        // publish a SET to a value topic — an unknown/unsafe shape, so we
+        // refuse to guess (documented gap).
         let Some(parent) = path.strip_suffix("/currentValue") else {
-            warn!("entity topic {} is not a currentValue topic; not published", path);
+            warn!("entity topic {path} is not a currentValue topic; not published");
             return;
         };
         let target = format!("{}/targetValue/set", parent);
@@ -77,7 +84,7 @@ fn build_options(cfg: &MqttConfig) -> MqttOptions {
     // incoming limit (observed 99657 bytes) — raise both limits.
     opts.set_max_packet_size(2 * 1024 * 1024, 2 * 1024 * 1024);
     opts.set_clean_session(false);
-        if let Some(u) = &cfg.username {
+    if let Some(u) = &cfg.username {
         if let Some(p) = &cfg.password {
             opts.set_credentials(u.clone(), p.expose_secret().to_string());
         }
@@ -85,54 +92,423 @@ fn build_options(cfg: &MqttConfig) -> MqttOptions {
     opts
 }
 
-/// Split a topic path `<prefix>/<node>/<node>/<channel_id>/<value_id>/currentValue`.
-fn parse_topic(topic: &str, prefix: &str) -> Option<(String, String, u16, u16)> {
-    let rest = topic.strip_prefix(prefix)?.trim_start_matches('/').to_string();
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() < 5 {
-        return None;
+/// Lowercase slug: keep ASCII alphanumerics, replace everything else with `_`.
+fn slugify(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(|c| c.to_lowercase()) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
     }
-    if parts[parts.len() - 1] != "currentValue" {
-        return None;
-    }
-    let value_id: u16 = parts[parts.len() - 2].parse().ok()?;
-    let channel_id: u16 = parts[parts.len() - 3].parse().ok()?;
-    let node = parts[0].to_string();
-    Some((node, rest, channel_id, value_id))
+    out.trim_matches('_').to_string()
 }
 
-/// Build the entity that corresponds to an incoming currentValue message.
-fn entity_from_topic(node: &str, payload: &str, topic_full: &str) -> Entity {
-    let payload_lc = payload.trim().to_ascii_lowercase();
-    let (kind, numeric) = match payload_lc.as_str() {
-        "on" | "off" | "1" | "0" | "true" | "false" | "open" | "closed" | "unlock" | "lock" => {
-            ("switch", None)
-        }
-        _ => ("sensor", payload.trim().parse::<f64>().ok()),
+/// Parsed view of an incoming MQTT topic (both shapes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedTopic {
+    pub node_location: Option<String>,
+    pub node_name: String,
+    pub channel_id: u16,
+    pub endpoint: Option<u16>,
+    pub property: Option<String>,
+    pub property_key: Option<String>,
+    pub value_id: Option<u16>,
+    pub is_old: bool,
+    pub rest: String,
+}
+
+/// Split a topic path `<prefix>/...` into its meaningful parts.
+pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
+    let rest = topic.strip_prefix(prefix)?.trim_start_matches('/').to_string();
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    if *parts.last()? == "currentValue" {
+        // Old shape: <node>/<node>/<channel_id>/<value_id>/currentValue
+        // (or a single-part node variant).
+        let value_id: u16 = parts[parts.len() - 2].parse().ok()?;
+        let channel_id: u16 = parts[parts.len() - 3].parse().ok()?;
+        let node = parts[0].to_string();
+        return Some(ParsedTopic {
+            node_location: None,
+            node_name: node,
+            channel_id,
+            endpoint: None,
+            property: Some("currentValue".to_string()),
+            property_key: None,
+            value_id: Some(value_id),
+            is_old: true,
+            rest,
+        });
+    }
+    // New shape: <location>/<node>/<channel>/<endpoint>/<property>[/<key>]
+    // or <node>/<channel>/<endpoint>/<property>[/<key>].
+    if parts.len() < 4 || parts.len() > 6 {
+        return None;
+    }
+    let last = *parts.last()?;
+    let keyed = last.chars().all(|c| c.is_ascii_digit())
+        && parts.len() >= 5
+        && !parts[parts.len() - 2].chars().all(|c| c.is_ascii_digit());
+    let (property, key, nodes_end) = if keyed {
+        (
+            parts[parts.len() - 2].to_string(),
+            Some(parts[parts.len() - 1].to_string()),
+            parts.len() - 2, // everything before property/key
+        )
+    } else {
+        (last.to_string(), None, parts.len() - 1) // everything before property
     };
-    let entity_id = format!("{}.{}", kind, node);
-    let mut attributes = serde_json::json!({ "raw": payload.trim() });
-    let unit = match numeric {
-        Some(n) => {
-            attributes["value"] = serde_json::json!(n);
-            None
-        }
-        None => None,
+    let property_idx = nodes_end;
+    let endpoint: u16 = parts[property_idx - 1].parse().ok()?;
+    let channel_id: u16 = parts[property_idx - 2].parse().ok()?;
+    let nodes = &parts[..property_idx - 2];
+    let (node_location, node_name) = match nodes.len() {
+        1 => (None, nodes[0].to_string()),
+        2 => (Some(nodes[0].to_string()), nodes[1].to_string()),
+        _ => return None,
     };
-    let state = match payload_lc.as_str() {
-        "on" | "1" | "true" | "open" | "unlock" => EntityState::On,
-        "off" | "0" | "false" | "closed" | "lock" => EntityState::Off,
+    Some(ParsedTopic {
+        node_location,
+        node_name,
+        channel_id,
+        endpoint: Some(endpoint),
+        property: Some(property),
+        property_key: key,
+        value_id: None,
+        is_old: false,
+        rest,
+    })
+}
+
+/// A parsed payload: JSON object or plain text. `value` is the JSON `value`
+/// field (or the parsed text), `node_name`/`node_location` the JSON-carried
+/// names when present.
+pub struct ParsedPayload {
+    pub value: Value,
+    pub text: String,
+    pub node_name: Option<String>,
+    pub node_location: Option<String>,
+}
+
+pub fn parse_payload(payload: &str) -> ParsedPayload {
+    let text = payload.trim().to_string();
+    if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+        if let Value::Object(obj) = &parsed {
+            let value = obj.get("value").cloned().unwrap_or(parsed.clone());
+            let node_name = obj
+                .get("nodeName")
+                .or_else(|| obj.get("node_name"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let node_location = obj
+                .get("nodeLocation")
+                .or_else(|| obj.get("node_location"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            return ParsedPayload { value, text, node_name, node_location };
+        }
+        return ParsedPayload { value: parsed, text, node_name: None, node_location: None };
+    }
+    let value = if let Ok(n) = text.parse::<f64>() {
+        Value::from(n)
+    } else if let Ok(b) = text.parse::<bool>() {
+        Value::from(b)
+    } else {
+        Value::String(text.clone())
+    };
+    ParsedPayload { value, text, node_name: None, node_location: None }
+}
+
+/// Domain + device_class implied by the topic's property/channel/node/location.
+/// The property token is the most discriminative element (e.g. "Door-Window",
+/// "alarmType"); node/location hints are only consulted when the property says
+/// nothing (or the topic reveals no property at all).
+fn classify(parsed: &ParsedTopic) -> (&'static str, Option<&'static str>) {
+    let property = parsed.property.as_deref().unwrap_or("").to_ascii_lowercase();
+    let node_hay = format!(
+        "{} {}",
+        parsed.node_name,
+        parsed.node_location.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+
+    // Property-specific first (most specific).
+    if !property.is_empty() {
+        if property.contains("door") || property.contains("window") || property.contains("contact") {
+            let dc = if property.contains("window") && !property.contains("door") {
+                Some("window")
+            } else {
+                Some("door")
+            };
+            return ("binary_sensor", dc);
+        }
+        if property.contains("occupant") || property.contains("occupancy") || property.contains("presence") {
+            return ("binary_sensor", Some("occupancy"));
+        }
+        if property.contains("motion") || property.contains("movement") {
+            return ("binary_sensor", Some("motion"));
+        }
+        if property.contains("alarm") || property.contains("notification") || property.contains("notifier") {
+            return ("sensor", None);
+        }
+        if property.contains("lock") || property.contains("unlock") {
+            return ("lock", Some("lock"));
+        }
+        if property.contains("switch") || property.contains("toggle") || property.contains("on_off") {
+            return ("switch", Some("switch"));
+        }
+        if property.contains("light") || property.contains("dimmer") || property.contains("brightness") {
+            return ("light", Some("light"));
+        }
+        if property.contains("cover") || property.contains("blind") || property.contains("shade")
+            || property.contains("shutter") || property.contains("awning")
+        {
+            return ("cover", Some("cover"));
+        }
+    }
+
+    // Node/location-based classification when the property is uninformative.
+    if node_hay.contains("door") || node_hay.contains("window") || node_hay.contains("contact") {
+        return ("binary_sensor", Some("door"));
+    }
+    if node_hay.contains("occupant") || node_hay.contains("occupancy") || node_hay.contains("presence") {
+        return ("binary_sensor", Some("occupancy"));
+    }
+    if node_hay.contains("motion") || node_hay.contains("movement") {
+        return ("binary_sensor", Some("motion"));
+    }
+    if node_hay.contains("lock") || node_hay.contains("unlock") {
+        return ("lock", Some("lock"));
+    }
+    if node_hay.contains("switch") || node_hay.contains("toggle") || node_hay.contains("on_off") {
+        return ("switch", Some("switch"));
+    }
+    if node_hay.contains("light") || node_hay.contains("dimmer") || node_hay.contains("brightness") {
+        return ("light", Some("light"));
+    }
+    if node_hay.contains("cover") || node_hay.contains("blind") || node_hay.contains("shade")
+        || node_hay.contains("shutter") || node_hay.contains("awning")
+    {
+        return ("cover", Some("cover"));
+    }
+    if parsed.channel_id == 50 {
+        return ("sensor", None);
+    }
+    ("sensor", None)
+}
+
+/// Payload-driven fallback for topics classified above (old-shape keeps this
+/// exactly as before).
+fn classify_fallback(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "switch",
+        Value::Number(n) => match n.as_f64() {
+            Some(1.0) | Some(0.0) => "switch",
+            _ => "sensor",
+        },
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "on" | "off" | "1" | "0" | "true" | "false" | "open" | "closed" | "unlock" | "lock" => "switch",
+            _ => "sensor",
+        },
+        _ => "sensor",
+    }
+}
+
+/// Detect a unit from the topic's property/node/location haystack.
+fn detect_unit(hay: &str) -> Option<&'static str> {
+    let h = hay.to_ascii_lowercase();
+    if h.contains("fahrenheit") || h.contains("°f") {
+        return Some("°F");
+    }
+    if h.contains("temperature") || h.contains("temp") || h.contains("°c") {
+        return Some("°C");
+    }
+    if h.contains("humidity")
+        || h.contains("humid")
+        || h.contains(" rh")
+        || h.ends_with("_rh")
+        || h.contains('%')
+    {
+        return Some("%");
+    }
+    if h.contains("kwh") || h.contains("kilowatt") {
+        return Some("kWh");
+    }
+    if h.contains("watt") || h.contains("power") || h.contains("consumption") || h.contains("meter") {
+        return Some("W");
+    }
+    if h.contains("mbar") || h.contains("hpa") || h.contains("pressure") {
+        return Some("hPa");
+    }
+    if h.contains("liter") || h.contains("litre") || h.contains("volume") || h.contains("flow") {
+        return Some("l");
+    }
+    if h.contains("length") || h.contains("distance") || h.contains("position") || h.contains("height") {
+        return Some("m");
+    }
+    None
+}
+
+fn device_class_for_sensor(unit: Option<&str>, hay: &str) -> Option<&'static str> {
+    if let Some(u) = unit {
+        match u {
+            "°C" | "°F" | "C" | "F" => return Some("temperature"),
+            "%" => {
+                if hay.contains("humid") || hay.contains(" rh") || hay.contains("_rh") || hay.contains("humidity") {
+                    return Some("humidity");
+                }
+                return None;
+            }
+            "W" => return Some("power"),
+            "kWh" => return Some("meter"),
+            _ => {}
+        }
+    }
+    if hay.contains("temp") || hay.contains("temperature") {
+        return Some("temperature");
+    }
+    if hay.contains("humid") || hay.contains(" rh") {
+        return Some("humidity");
+    }
+    None
+}
+
+fn state_from_value(value: &Value) -> EntityState {
+    match value {
+        Value::Bool(true) => EntityState::On,
+        Value::Bool(false) => EntityState::Off,
+        Value::Number(n) => match n.as_f64() {
+            Some(1.0) => EntityState::On,
+            Some(0.0) => EntityState::Off,
+            _ => EntityState::Unknown,
+        },
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "open" | "unlock" | "unlocked" => EntityState::On,
+            "off" | "0" | "false" | "closed" | "lock" | "locked" => EntityState::Off,
+            _ => EntityState::Unknown,
+        },
         _ => EntityState::Unknown,
+    }
+}
+
+/// Build the entity that corresponds to an incoming message (both shapes).
+pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) -> Entity {
+    let payload = parse_payload(payload);
+    let hay = format!(
+        "{} {} {}",
+        parsed.property.as_deref().unwrap_or(""),
+        parsed.node_name,
+        parsed.node_location.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+
+    // Domain: property/channel-driven for new-shape topics; payload-driven
+    // (old behavior) for old-shape and for anything the hints miss.
+    let (domain, mut device_class) = if parsed.is_old {
+        (classify_fallback(&payload.value), None)
+    } else {
+        let (d, dc) = classify(parsed);
+        if d == "sensor" && dc.is_none() {
+            // Sensor lane — but a boolean or explicit on/off-ish payload is
+            // still a switch-like signal (e.g. a switch channel whose property
+            // name is uninformative). Numerics stay sensor-domain regardless
+            // (a 0/1 "state" is just as likely to be an alarm type as a switch).
+            match &payload.value {
+                Value::Bool(_) => ("switch", Some("switch")),
+                Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                    "on" | "off" | "true" | "false" | "open" | "closed" | "unlock" | "lock" => {
+                        ("switch", Some("switch"))
+                    }
+                    _ => ("sensor", None),
+                },
+                _ => ("sensor", None),
+            }
+        } else {
+            (d, dc)
+        }
     };
+
+    // Unit + device_class for sensor-ish domains.
+    let unit = detect_unit(&hay);
+    let unit_str = unit.map(|u| u.to_string());
+
+    if domain == "sensor" {
+        device_class = device_class_for_sensor(unit, &hay);
+    }
+
+    // Old shape keeps its exact classification semantics (payload-driven).
+    let node_name = parsed.node_name.clone();
+    let attr_node_name = payload.node_name.clone().unwrap_or_else(|| node_name.clone());
+    let attr_location = payload
+        .node_location
+        .clone()
+        .or_else(|| parsed.node_location.clone());
+
+    let state = if parsed.is_old {
+        // Old behavior: exact payload heuristic.
+        match payload.text.to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "open" | "unlock" => EntityState::On,
+            "off" | "0" | "false" | "closed" | "lock" => EntityState::Off,
+            _ => EntityState::Unknown,
+        }
+    } else {
+        state_from_value(&payload.value)
+    };
+
+    let id_slug = if parsed.is_old {
+        format!("{domain}.{}", slugify(&node_name))
+    } else {
+        let mut parts = Vec::new();
+        if let Some(loc) = parsed.node_location.as_deref() {
+            parts.push(slugify(loc));
+        }
+        parts.push(slugify(&node_name));
+        parts.push(parsed.channel_id.to_string());
+        if let Some(prop) = parsed.property.as_deref() {
+            parts.push(slugify(prop));
+        }
+        if let Some(key) = parsed.property_key.as_deref() {
+            parts.push(slugify(key));
+        }
+        format!("{domain}.{}", parts.join("_"))
+    };
+
+    let display_name = attr_node_name.replace('_', " ");
+
+    let mut attributes = serde_json::json!({
+        "raw": payload.text.clone(),
+        "value": payload.value.clone(),
+        "nodeName": attr_node_name,
+        "topic_path": topic_full,
+    });
+    if let Some(loc) = attr_location.as_deref() {
+        attributes["nodeLocation"] = serde_json::Value::String(loc.to_string());
+    }
+    if let Some(u) = &unit_str {
+        attributes["unit"] = serde_json::Value::String(u.clone());
+        attributes["unit_of_measurement"] = serde_json::Value::String(u.clone());
+    }
+    if let Some(dc) = device_class {
+        attributes["device_class"] = serde_json::Value::String(dc.to_string());
+    }
+    if domain == "light" {
+        if let Some(n) = payload.value.as_f64() {
+            attributes["brightness"] = serde_json::json!(n.clamp(0.0, 255.0) as u64);
+        }
+    }
     Entity {
-        id: entity_id,
-        display_name: node.replace('_', " "),
+        id: id_slug.clone(),
+        display_name,
         platform: EntityPlatform::Mqtt,
         state,
         attributes,
-        device_id: Some(node.to_string()),
+        device_id: Some(node_name.clone()),
         room: None,
-        unit,
+        unit: unit_str,
         updated_at: String::new(), // filled in by upsert
         topic_path: Some(topic_full.to_string()),
     }
@@ -179,12 +555,12 @@ pub async fn run(
                         if !topic.starts_with(&config.prefix) {
                             continue;
                         }
-                        if let Some((node, _rest, channel_id, value_id)) = parse_topic(&topic, &config.prefix) {
-                            let entity = entity_from_topic(&node, &payload, &topic);
+                        if let Some(parsed) = parse_topic(&topic, &config.prefix) {
+                            let entity = entity_from_topic(&parsed, &payload, &topic);
                             let change = entities.upsert(entity);
                             info!(
                                 entity_id = %change.entity_id,
-                                channel_id, value_id,
+                                channel_id = parsed.channel_id,
                                 "upserted entity from mqtt"
                             );
                         }
@@ -254,22 +630,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_topic() {
-        let (node, rest, channel_id, value_id) =
-            parse_topic("homeassistant/node_a/node_a/37/0/currentValue", "homeassistant").unwrap();
-        assert_eq!(node, "node_a");
-        assert_eq!(rest, "node_a/node_a/37/0/currentValue");
-        assert_eq!(channel_id, 37);
-        assert_eq!(value_id, 0);
+    fn parses_old_shape_topic() {
+        let p = parse_topic("homeassistant/node_a/node_a/37/0/currentValue", "homeassistant").unwrap();
+        assert!(p.is_old);
+        assert_eq!(p.node_name, "node_a");
+        assert_eq!(p.channel_id, 37);
+        assert_eq!(p.value_id, Some(0));
+        assert_eq!(p.rest, "node_a/node_a/37/0/currentValue");
+    }
+
+    #[test]
+    fn parses_new_shape_topic() {
+        let p = parse_topic("homeassistant/Garage/Power_Meter/50/0/value/66049", "homeassistant").unwrap();
+        assert!(!p.is_old);
+        assert_eq!(p.node_location.as_deref(), Some("Garage"));
+        assert_eq!(p.node_name, "Power_Meter");
+        assert_eq!(p.channel_id, 50);
+        assert_eq!(p.endpoint, Some(0));
+        assert_eq!(p.property.as_deref(), Some("value"));
+        assert_eq!(p.property_key.as_deref(), Some("66049"));
+    }
+
+    #[test]
+    fn parses_unkeyed_new_shape_topic() {
+        let p = parse_topic("homeassistant/garage/garage_inside_door/48/0/Door-Window", "homeassistant").unwrap();
+        assert!(!p.is_old);
+        assert_eq!(p.channel_id, 48);
+        assert_eq!(p.endpoint, Some(0));
+        assert_eq!(p.property.as_deref(), Some("Door-Window"));
+        assert_eq!(p.property_key, None);
+        assert_eq!(p.node_name, "garage_inside_door");
+        assert_eq!(p.node_location.as_deref(), Some("garage"));
     }
 
     #[test]
     fn classifies_switch_payloads() {
-        let e = entity_from_topic("node_a", "ON", "homeassistant/node_a/node_a/37/0/currentValue");
+        let e = entity_from_topic(
+            &parse_topic("homeassistant/node_a/node_a/37/0/currentValue", "homeassistant").unwrap(),
+            "ON",
+            "homeassistant/node_a/node_a/37/0/currentValue",
+        );
         assert_eq!(e.id, "switch.node_a");
         assert!(matches!(e.state, EntityState::On));
-        let e2 = entity_from_topic("node_b", "12.5", "homeassistant/node_b/node_b/1/0/currentValue");
+
+        let e2 = entity_from_topic(
+            &parse_topic("homeassistant/node_b/node_b/1/0/currentValue", "homeassistant").unwrap(),
+            "12.5",
+            "homeassistant/node_b/node_b/1/0/currentValue",
+        );
         assert_eq!(e2.id, "sensor.node_b");
         assert!((e2.attributes["value"].as_f64().unwrap() - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_new_shape_json_payload_as_sensor() {
+        let p = parse_topic("homeassistant/Garage/Power_Meter/50/0/value/66049", "homeassistant").unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1718000000000,"value":2493.416,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            "homeassistant/Garage/Power_Meter/50/0/value/66049",
+        );
+        assert_eq!(e.id, "sensor.garage_power_meter_50_value_66049");
+        assert!(matches!(e.state, EntityState::Unknown));
+        assert_eq!(e.unit.as_deref(), Some("W"));
+        assert_eq!(e.attributes["device_class"].as_str(), Some("power"));
+        assert_eq!(e.attributes["value"].as_f64().unwrap(), 2493.416);
+        assert_eq!(e.attributes["nodeName"].as_str(), Some("Power Meter"));
+        assert_eq!(e.attributes["nodeLocation"].as_str(), Some("Garage"));
+        assert_eq!(e.attributes["topic_path"].as_str(), Some("homeassistant/Garage/Power_Meter/50/0/value/66049"));
+    }
+
+    #[test]
+    fn parses_door_topic_as_binary_sensor() {
+        let p = parse_topic("homeassistant/garage/garage_inside_door/48/0/Door-Window", "homeassistant").unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1718000000000,"value":"open","nodeName":"garage_inside_door","nodeLocation":"garage"}"#,
+            "homeassistant/garage/garage_inside_door/48/0/Door-Window",
+        );
+        assert_eq!(e.id, "binary_sensor.garage_garage_inside_door_48_door_window");
+        assert_eq!(e.unit, None);
+        assert_eq!(e.attributes["device_class"].as_str(), Some("door"));
+        assert!(matches!(e.state, EntityState::On));
+    }
+
+    #[test]
+    fn alarm_topic_falls_back_to_sensor_lane() {
+        let p = parse_topic("homeassistant/garage/garage_inside_door/113/0/alarmType", "homeassistant").unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1718000000000,"value":0,"nodeName":"garage_inside_door","nodeLocation":"garage"}"#,
+            "homeassistant/garage/garage_inside_door/113/0/alarmType",
+        );
+        assert_eq!(e.id, "sensor.garage_garage_inside_door_113_alarmtype");
+        assert_eq!(e.device_id.as_deref(), Some("garage_inside_door"));
     }
 }

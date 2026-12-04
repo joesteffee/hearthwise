@@ -325,7 +325,16 @@ impl Config {
         let mqtt_password = resolve_optional_secret(raw_mqtt.password).await;
 
         let homekit = raw.homekit.unwrap_or_default();
-        let homekit_expose = homekit.expose.unwrap_or_else(|| vec!["all".to_string()]);
+        let homekit_expose = homekit.expose.unwrap_or_else(|| {
+            vec![
+                "switch.*".to_string(),
+                "light.*".to_string(),
+                "cover.*".to_string(),
+                "sensor.*".to_string(),
+                "binary_sensor.*".to_string(),
+                "lock.*".to_string(),
+            ]
+        });
 
         let automations = raw.automations.unwrap_or_default();
         let automations_file = automations.file.clone()

@@ -37,6 +37,11 @@ homekit:
   # Which hearthwise entities are exposed to HomeKit. Prefix "all" or explicit list.
   expose:
     - "switch.*"
+    - "light.*"
+    - "cover.*"
+    - "sensor.*"
+    - "binary_sensor.*"
+    - "lock.*"
 
 # Alexa custom skill (HTTP endpoint; no credentials here — skill config lives in the Alexa portal)
 alexa:

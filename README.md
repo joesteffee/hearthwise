@@ -7,9 +7,13 @@ and control the same entities.
 
 ## What it does
 
-- **MQTT ingest + command replay**: subscribes `homeassistant/#`, parses
-  `homeassistant/<nodeName>/<nodeName>/<channel_id>/<value_id>/currentValue` into
-  `switch.<nodeName>` / `sensor.<nodeName>` entities, re-publishes `targetValue/set` commands,
+- **MQTT ingest + command replay**: subscribes `homeassistant/#`, parses both zwavejs2mqtt
+  shapes — new-format `homeassistant/<nodeLocation>/<nodeName>/<channel_id>/<endpoint>/<propertyName>`
+  and `.../<propertyKey>` (e.g. `.../Power_Meter/50/0/value/66049`,
+  `.../garage_inside_door/48/0/Door-Window`) and the older
+  `homeassistant/<nodeName>/<nodeName>/<channel_id>/<value_id>/currentValue` — into
+  `<domain>.<node_slug>[_<channel>_<property>[_<key>]]` entities (domains: `sensor`,
+  `binary_sensor`, `switch`, `lock`, `light`, `cover`), re-publishes `targetValue/set` commands,
   and re-publishes state so Home Assistant keeps working side-by-side. Re-subscribes
   periodically after disconnects; network errors are logged, never fatal.
 - **HTTP API** (axum, JSON): `/health`, `/v1/entities`, `/v1/entities/{id}`,
@@ -26,7 +30,11 @@ and control the same entities.
   which were dropped, and which need manual review). Unknown triggers/actions are logged and
   skipped, never fatal.
 - **HomeKit** (best-effort): serves HomeKit over IP using `homecore-hap`. mDNS announces the
-  service; pairing + characteristic read are wired. **See the honest HomeKit status below.**
+  service; pairing + characteristic read are wired. `switch` → Switch Accessory (On);
+  `light` → Lightbulb (On + optional Brightness); `binary_sensor` (door/window → ContactSensor,
+  motion → MotionSensor, occupancy → OccupancySensor); `sensor` (temperature → TemperatureSensor,
+  humidity → HumiditySensor); `cover` → Door; `lock` → Lock. Unmappable entities are skipped at
+  registration (logged at debug level). **See the honest HomeKit status below.**
 - **Alexa**: POST-only Smart Home skill endpoints (`/alexa/discovery`, `/alexa/execute`,
   `/alexa/report`). Responses use the Alexa directive envelope
   `{"event":{"header":{...},"payload":{...}}}`.
@@ -63,7 +71,7 @@ See `hearthwise.example.yaml` for every field. Highlights:
 | `mqtt.broker` | broker host:port (required) |
 | `mqtt.relay_to_broker` | re-publish state back to the broker for HA compat |
 | `public_url` | base URL used for Alexa webhooks |
-| `homekit.enabled` / `.host` / `.port` / `.expose` | HomeKit toggle + bind + expose globs (`all` or prefixes like `switch.*`) |
+| `homekit.enabled` / `.host` / `.port` / `.expose` | HomeKit toggle + bind + expose globs (default `switch.*`, `light.*`, `cover.*`, `sensor.*`, `binary_sensor.*`, `lock.*`; `all` or explicit lists also work) |
 | `alexa.enabled` / `.host` / `.port` | Alexa skill endpoint toggle |
 | `mcp.enabled` / `.path` | MCP streamable-HTTP server |
 | `automations.enabled` / `.file` / `.auto_migrate` | automations toggle + YAML path |
@@ -134,9 +142,14 @@ HomeKit is **best-effort**, not production. The crate uses the `homecore-hap` cr
 and a setup code exposed once at startup, and mDNS announcement via `mdns-sd`. What it is
 **not**: a certified HAP implementation. The mDNS advertiser only activates when `host` is an
 explicit IP address (a bare hostname yields a `NullAdvertiser` and logs a warning). Entities
-are exposed to HomeKit only when they pass `homekit.expose` (`all` or glob prefixes). Switch-like
-entities are published as `OnOff` characteristics; read-only/unknown entities are announced
-as switch-like placeholders and their reported state mirrors the registry. Pairing crypto is
+are exposed to HomeKit only when they pass `homekit.expose` (default
+`switch.*`, `light.*`, `cover.*`, `sensor.*`, `binary_sensor.*`, `lock.*`). `switch` → Switch
+Accessory (On), `light` → Lightbulb (On + optional Brightness), `binary_sensor` (door/window →
+ContactSensor, motion → MotionSensor, occupancy → OccupancySensor), `sensor` (°C/°F →
+TemperatureSensor, % humidity → HumiditySensor), `cover` → Door (open/closed), `lock` → Lock
+(locked/unlocked). Other sensors (watts/kWh/hPa/l/m) and alarm/notification channels have no
+HomeKit mapping in `homecore-hap` 0.1.0-alpha.0 and are skipped at registration (logged at
+debug level), while the registry keeps them for the API/Alexa/MCP surfaces. Pairing crypto is
 delegated to the crate; do not treat this as an Apple-Home-certified server.
 
 ## Alexa status — honest
