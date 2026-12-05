@@ -990,10 +990,9 @@ dependencies = [
 [[package]]
 name = "homecore-hap"
 version = "0.1.0-alpha.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f90316ce31226a58374bdec58a5cf317cc32d8140d50f8055cd56f7bc4ff45f4"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.2.17",

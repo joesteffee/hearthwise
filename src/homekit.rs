@@ -172,7 +172,21 @@ pub async fn start_homekit(
         .accessory_id()
         .context("accessory_id from pairing store")?;
 
-    let record = HapServiceRecord::bridge(&config.homekit.service_name, port, &accessory_id);
+    // Compute the setup-hash for the mDNS "sh" TXT field.  This is required
+    // for the Home app to bind the QR setup-id to this accessory; without it
+    // the user sees "setup code is incorrect" even when the code is right.
+    let setup_hash = provisioning
+        .store
+        .setup_hash()
+        .context("computing homekit setup-hash for mDNS advertisement")?;
+    info!("homekit: setup-hash (sh) = {setup_hash}");
+
+    let record = HapServiceRecord::bridge_with_setup_hash(
+        &config.homekit.service_name,
+        port,
+        &accessory_id,
+        setup_hash,
+    );
 
     // mDNS advertiser: only when host is an explicit LAN address.
     let advertise_ip = advertise_ip(&config.homekit.host);
