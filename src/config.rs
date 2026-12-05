@@ -321,6 +321,18 @@ impl Config {
         let api_tokens = raw.api_tokens.unwrap_or_default();
         let local = resolve_optional_secret(api_tokens.local).await;
         let agents = resolve_optional_secret(api_tokens.agents).await;
+        // Environment overrides win over the file. Lets deployments inject
+        // tokens via container env (--env-file) without touching the yaml.
+        let local = std::env::var("HEARTHWISE_LOCAL_API_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| SecretString::from(s))
+            .or(local);
+        let agents = std::env::var("HEARTHWISE_AGENTS_API_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| SecretString::from(s))
+            .or(agents);
 
         let mqtt_password = resolve_optional_secret(raw_mqtt.password).await;
 
