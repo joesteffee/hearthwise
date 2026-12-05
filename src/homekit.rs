@@ -41,14 +41,33 @@ pub struct HomeKitHandle {
     pub registered: usize,
 }
 
-/// Resolve the LAN address to advertise for mDNS. Returns None when the
-/// bind host is a wildcard/loopback or unparseable — caller skips mDNS.
-fn advertise_ip(host: &str) -> Option<IpAddr> {
-    let ip: IpAddr = host.parse().ok()?;
-    if ip.is_unspecified() || ip.is_loopback() {
-        return None;
+/// Detect this host's primary outbound IPv4 without sending any packets:
+/// connect a UDP socket to a public address and read the local address the
+/// kernel picked for that route. None when there is no route at all.
+fn detect_lan_ip() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(v4) => Some(IpAddr::V4(*v4.ip())),
+        SocketAddr::V6(_) => None,
     }
-    Some(ip)
+}
+
+/// Resolve the address to advertise for mDNS. An explicit non-loopback host
+/// wins; a wildcard/empty (or unparseable) host falls back to auto-detecting
+/// the container's LAN IP — the bind stays 0.0.0.0 while the advertisement
+/// carries a concrete address, so pairing works even though the container IP
+/// is not static. Loopback binds are never advertised.
+fn advertise_ip(host: &str) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return None;
+        }
+        if !ip.is_unspecified() {
+            return Some(ip);
+        }
+    }
+    detect_lan_ip()
 }
 
 fn hostname_for(service_name: &str) -> String {
@@ -172,7 +191,7 @@ pub async fn start_homekit(
             }
         }
         None => {
-            info!("homekit: mDNS skipped (host {bind_host:?} is wildcard/loopback; set homekit.host to a LAN IP to enable)");
+            info!("homekit: mDNS skipped (no LAN address to advertise; set homekit.host to a LAN IP or give the container a routable interface)");
             Arc::new(NullAdvertiser) as Arc<dyn MdnsAdvertiser>
         }
     };
