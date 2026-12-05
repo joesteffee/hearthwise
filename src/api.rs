@@ -308,7 +308,10 @@ pub fn router(
         .merge(alexa);
 
     if let Some(mcp) = mcp_service {
-        app = app.merge(mcp);
+        // /mcp is agents-only: a local token must not unlock it.
+        app = app.merge(
+            mcp.route_layer(middleware::from_fn_with_state(state.clone(), require_agents_auth)),
+        );
     }
 
     let app = app.with_state(state.clone());
