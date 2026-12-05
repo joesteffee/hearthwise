@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<CommunityApplications>
+  <Profile>**Hearthwise** is an API-first home automation hub for people who want
+their automation logic under version control instead of behind a UI.
+
+It speaks your existing devices:
+
+- **z-wave via MQTT** — subscribes to zwavejs2mqtt topics (both current and
+  legacy message shapes) and builds a live entity registry.
+- **Apple HomeKit** — exposes selectable devices (switches, lights, contacts,
+  motion/occupancy sensors, temperature/humidity, covers, locks) to Apple
+  Home over LAN.
+- **Alexa Smart Home** — skill endpoint for discovery, state reports and
+  announcements.
+- **MCP server** — full-featured Model Context Protocol endpoint so AI agents
+  can query and control your home.
+
+State history is persisted to SQLite (raw samples for two weeks, long-term
+rollups), and automations are plain YAML files you can keep in Git — with a
+migration report for Home Assistant `automations.yaml` import.
+
+Security: every API endpoint except `/health` requires a bearer token. Tokens
+can be supplied in the config file or injected as container environment
+variables, so nothing secret ever touches your template.
+
+This template requires an MQTT broker reachable from the container (for
+example Eclipse Mosquitto with the zwavejs2mqtt plugin).</Profile>
+  <Icon>https://raw.githubusercontent.com/joesteffee/hearthwise/main/icon.png</Icon>
+  <WebPage>https://github.com/joesteffee/hearthwise</WebPage>
+</CommunityApplications>

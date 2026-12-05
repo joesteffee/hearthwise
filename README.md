@@ -59,6 +59,42 @@ cargo run -- serve
   install graceful-shutdown handlers (SIGINT/SIGTERM) and exit cleanly.
 - `hearthwise migrate --from <file> [--out <dir>]` — run the HA migration; prints the report.
 
+## Install on unRAID
+
+The repository ships a Community Applications-compatible Docker template in
+`templates/hearthwise.xml`, plus `ca_profile.xml` and `icon.png` so the repo
+can also be submitted to [ca.unraid.net/submit](https://ca.unraid.net/submit).
+
+### Install the template (one time)
+
+unRAID 6.10 removed remote "Template Repositories", so copy the template onto
+the flash drive once:
+
+```sh
+mkdir -p /boot/config/plugins/dockerMan/templates-user
+curl -fsSL https://raw.githubusercontent.com/joesteffee/hearthwise/main/templates/hearthwise.xml \
+  -o /boot/config/plugins/dockerMan/templates-user/hearthwise.xml
+```
+
+Then **Docker tab → Add Container → Template: hearthwise**, set the two API
+token variables (masked fields in the form; generate with
+`openssl rand -hex 32`), pick the Docker network that can reach your MQTT
+broker, and **Apply**. The template pulls `ghcr.io/joesteffee/hearthwise:latest`,
+which is built by the GitHub Actions workflow in `.github/workflows/docker.yml`.
+
+Before first start, create `/mnt/cache/appdata/hearthwise/hearthwise.yaml`
+(from `hearthwise.example.yaml`) and set `automations.file` to
+`/data/automations.yaml` if you use automations.
+
+### Submit to Community Applications (optional)
+
+1. Repo must be public with the MIT `LICENSE` at the root (done).
+2. Go to [ca.unraid.net/submit/new](https://ca.unraid.net/submit/new), enter
+   this repo's GitHub URL, then **Validate → Scan → Submit**.
+3. Note: the template's default `Network` (`br0.2`) and appdata paths target a
+   specific house setup; switch them to `bridge` and `/mnt/user/appdata/...`
+   if you want a fully generic listing.
+
 ## Configuration
 
 See `hearthwise.example.yaml` for every field. Highlights:
@@ -78,10 +114,13 @@ See `hearthwise.example.yaml` for every field. Highlights:
 | `history.raw_days` / `.rollup_days` | retention hints |
 | `modules.power` / `.solar` / `.envoy` | module enablement |
 
-**Secrets.** `api_tokens` (and any `vault://<item-id>` value) is resolved at startup by POSTing to
-`https://vault.somewhat.me/api/object/<item-id>` with the bearer token from `VAULT_API_TOKEN`
-or `/secrets/vault_token`. If the vault is unreachable, the value is set to `None` with a warning
-(fail-closed) and **no value is ever logged**.
+**Secrets.** `api_tokens` values may be literal strings or `vault://<item-id>` refs (resolved at
+startup by POSTing to `https://vault.somewhat.me/api/object/<item-id>` with the bearer token from
+`VAULT_API_TOKEN` or `/secrets/vault_token`; if the vault is unreachable the value is `None` with
+a warning — fail-closed, and **no value is ever logged**). Environment overrides win over the
+file: set `HEARTHWISE_LOCAL_API_TOKEN` and/or `HEARTHWISE_AGENTS_API_TOKEN` (e.g. via
+`docker run --env-file`) to inject tokens without touching the yaml — the recommended path for
+container deployments.
 
 ## HTTP endpoints
 

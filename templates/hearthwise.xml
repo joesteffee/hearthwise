@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>hearthwise</Name>
+  <Repository>ghcr.io/joesteffee/hearthwise:latest</Repository>
+  <Registry>https://ghcr.io/joesteffee/hearthwise</Registry>
+  <Network>br0.2</Network>
+  <MyIP/>
+  <MyMAC/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project>https://github.com/joesteffee/hearthwise</Project>
+  <ReadMe>https://raw.githubusercontent.com/joesteffee/hearthwise/main/README.md</ReadMe>
+  <Overview>Hearthwise is an API-first home automation hub: z-wave devices via MQTT (zwavejs2mqtt), Apple HomeKit exposure, an Alexa Smart Home endpoint, a full MCP server for AI agents, SQLite state history, and YAML automations with a Home Assistant migration report. Every endpoint except /health requires a bearer token. Requires an MQTT broker reachable from the container (e.g. Eclipse Mosquitto with zwavejs2mqtt).</Overview>
+  <Category>HomeAutomation:</Category>
+  <WebUI>http://[IP]:[PORT:3000]/health</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/joesteffee/hearthwise/main/templates/hearthwise.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/joesteffee/hearthwise/main/icon.png</Icon>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>An MQTT broker (e.g. Eclipse Mosquitto with zwavejs2mqtt) reachable from this container, and a hearthwise.yaml config file mounted read-only at /etc/hearthwise/hearthwise.yaml (see the repository README for an example).</Requires>
+  <Changes>2026-12-04 Initial release: entity registry over zwavejs2mqtt MQTT, HomeKit accessory exposure, Alexa Smart Home endpoint, MCP server, REST API with bearer-token auth, SQLite history, YAML automations, Home Assistant migration report.</Changes>
+  <Date>2026-12-04</Date>
+  <MinVer>6.10</MinVer>
+  <License>MIT</License>
+  <ExtraSearchTerms>home automation mqtt zwave homekit alexa mcp smart home api</ExtraSearchTerms>
+  <Config Name="WebUI" Target="3000" Default="3000" Mode="tcp" Description="HTTP API port: /health, /v1/* REST, /mcp (agents) and the Alexa Smart Home endpoint." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="HomeKit" Target="51826" Default="51826" Mode="tcp" Description="HomeKit accessory port. Must match homekit.port in hearthwise.yaml." Type="Port" Display="always" Required="false" Mask="false">51826</Config>
+  <Config Name="Traefik LB" Target="traefik.http.services.hearthwise.loadbalancer.server.port" Default="" Mode="" Description="Traefik service port label — required when Traefik routes by container name (*.int.somewhat.me style setups)." Type="Label" Display="always" Required="false" Mask="false">3000</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/cache/appdata/hearthwise" Mode="rw" Description="Writable data directory: SQLite history DB and automations.yaml." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/hearthwise</Config>
+  <Config Name="Config file" Target="/etc/hearthwise/hearthwise.yaml" Default="/mnt/cache/appdata/hearthwise/hearthwise.yaml" Mode="ro" Description="hearthwise.yaml configuration file, mounted read-only. Start from the example config in the repository README." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/hearthwise/hearthwise.yaml</Config>
+  <Config Name="Local API token" Target="HEARTHWISE_LOCAL_API_TOKEN" Default="" Mode="" Description="Bearer token for local/LAN API clients (/v1/*). Overrides api_tokens.local in hearthwise.yaml. Generate one with: openssl rand -hex 32" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Agents API token" Target="HEARTHWISE_AGENTS_API_TOKEN" Default="" Mode="" Description="Bearer token for agent/MCP clients (/v1/* and /mcp). Overrides api_tokens.agents in hearthwise.yaml. Generate one with: openssl rand -hex 32" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Timezone" Target="TZ" Default="" Mode="" Description="Timezone used for time-based automations, e.g. America/Los_Angeles." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Log level" Target="RUST_LOG" Default="info" Mode="" Description="tracing log level: error, warn, info, debug, trace." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+  <Config Name="HOME" Target="HOME" Default="/data" Mode="" Description="Writable home directory for the container process." Type="Variable" Display="advanced" Required="false" Mask="false">/data</Config>
+</Container>
