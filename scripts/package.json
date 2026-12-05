@@ -1,0 +1,5 @@
+{
+  "name": "hearthwise-qr",
+  "private": true,
+  "dependencies": { "qrcode": "^1.5.4" }
+}
