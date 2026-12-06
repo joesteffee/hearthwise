@@ -1,0 +1,60 @@
+# Hearthwise automations, migrated from the Home Assistant install on Tower.
+#
+# Entity ids here are the ids hearthwise actually ingests from zwavejs2mqtt
+# (location_node_channel), not the Home Assistant entity ids. Verify with:
+#   curl -H "Authorization: Bearer $TOKEN" https://hearthwise.int.somewhat.me/v1/entities
+#
+# Triggers: state_change | time | command
+# Conditions: state_eq | state_neq | present | enabled
+# Actions: notify | set_entity | log
+
+- name: Announce when a garage door opens
+  trigger:
+    type: state_change
+    entity_id: cover.leftgarage
+    to: "on"
+  action:
+    type: notify
+    channel: alexa
+    message: "The left garage door is open"
+
+- name: Announce when a garage door closes
+  trigger:
+    type: state_change
+    entity_id: cover.leftgarage
+    to: "off"
+  action:
+    type: notify
+    channel: alexa
+    message: "The left garage door is closed"
+
+- name: Log when an obstruction is detected in the main garage
+  trigger:
+    type: state_change
+    entity_id: binary_sensor.maingarage
+    to: "on"
+  action:
+    type: log
+    message: "Main garage obstruction detected"
+
+- name: Turn the outside porch light off at midnight
+  trigger:
+    type: time
+    at: "00:00"
+  action:
+    type: set_entity
+    entity_id: switch.outside_porch_37
+    value: "off"
+
+- name: Announce the laundry is still running at 21:00
+  trigger:
+    type: time
+    at: "21:00"
+  condition:
+    - type: state_eq
+      entity_id: switch.garage_laundry_37
+      value: "on"
+  action:
+    type: notify
+    channel: alexa
+    message: "The laundry is still running"
