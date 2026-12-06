@@ -10,3 +10,6 @@ secrets/
 
 # HomeKit pairing QR contains the live setup code — keep out of the public repo
 hearthwise-homekit-qr.png
+
+# scripts/ dependencies (fast-srp-hap, qrcode)
+scripts/node_modules/

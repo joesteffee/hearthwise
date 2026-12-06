@@ -1,5 +1,9 @@
 {
-  "name": "hearthwise-qr",
+  "name": "hearthwise-scripts",
   "private": true,
-  "dependencies": { "qrcode": "^1.5.4" }
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "fast-srp-hap": "^2.0.5"
+  },
+  "description": "Diagnostics: HomeKit pairing QR + live HAP probes"
 }
