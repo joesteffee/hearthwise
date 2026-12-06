@@ -608,6 +608,11 @@ fn is_generic_property(property: &str) -> bool {
 /// the rest would create duplicate accessories that flap between pending and
 /// actual state.
 fn is_observable_property(property: Option<&str>, key: Option<&str>) -> bool {
+    // A channel-level "status" is node liveness (`{"value":true,"status":
+    // "Alive"}`), not a controllable device state.
+    if property.map(|p| p.eq_ignore_ascii_case("status")).unwrap_or(false) && key.is_none() {
+        return false;
+    }
     // `<ch>/44/0/level/<n>` is a configuration-parameter sweep (one topic per
     // parameter index), not device state.
     if property.map(|p| p.eq_ignore_ascii_case("level")).unwrap_or(false) && key.is_some() {
@@ -835,9 +840,14 @@ pub async fn run(
     mut event_tx: mpsc::UnboundedReceiver<MqttCommand>,
 ) -> anyhow::Result<()> {
     let opts = build_options(&config);
-    let (client, mut eventloop) = AsyncClient::new(opts, 10);
+    // A larger in-flight window keeps a retained-topic burst from backing up.
+    let (client, mut eventloop) = AsyncClient::new(opts, 100);
     let sub_topic = format!("{}/#", config.prefix);
-    let sub_result = client.subscribe(sub_topic.clone(), QoS::AtLeastOnce).await;
+    // QoS 0 on purpose: a QoS 1 subscription makes mosquitto queue the whole
+    // retained backlog (13k topics here) and silently drop it when the
+    // client's in-flight window (10) fills. State is re-published on every
+    // zwave value change, so at-most-once is the right trade.
+    let sub_result = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await;
     if let Err(e) = sub_result {
         warn!("initial subscribe to {} failed: {e}", sub_topic);
     }
@@ -909,7 +919,7 @@ pub async fn run(
                                         };
                                         state_topics.insert(full.clone(), entity.id.clone());
                                         let _ = client
-                                            .subscribe(full.clone(), QoS::AtLeastOnce)
+                                            .subscribe(full.clone(), QoS::AtMostOnce)
                                             .await;
                                     }
                                     let change = entities.upsert(entity);
@@ -1002,7 +1012,7 @@ pub async fn run(
         }
 
         if last_resubscribe.elapsed() >= Duration::from_secs(30) {
-            if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtLeastOnce).await {
+            if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await {
                 debug!("re-subscribe failed: {e}");
             }
             last_resubscribe = std::time::Instant::now();
