@@ -179,13 +179,18 @@ pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
         return None;
     }
     if *parts.last()? == "currentValue" {
-        // Old shape: <node>/<node>/<channel_id>/<value_id>/currentValue
-        // (or a single-part node variant).
+        // Old shape: <location>/<node>/<channel_id>/<value_id>/currentValue
+        // (or a shorter <node>/<channel>/<value_id>/currentValue variant).
         let value_id: u16 = parts[parts.len() - 2].parse().ok()?;
         let channel_id: u16 = parts[parts.len() - 3].parse().ok()?;
-        let node = parts[0].to_string();
+        let nodes = &parts[..parts.len() - 3];
+        let (node_location, node) = match nodes.len() {
+            1 => (None, nodes[0].to_string()),
+            n if n >= 2 => (Some(nodes[0].to_string()), nodes[1].to_string()),
+            _ => return None,
+        };
         return Some(ParsedTopic {
-            node_location: None,
+            node_location,
             node_name: node,
             channel_id,
             endpoint: None,
@@ -587,6 +592,44 @@ fn state_from_value(value: &Value) -> EntityState {    match value {
     }
 }
 
+/// Property names that carry no information beyond "this is the value of the
+/// channel" — omitted from entity ids so ids stay readable and stable.
+fn is_generic_property(property: &str) -> bool {
+    matches!(
+        property.to_ascii_lowercase().as_str(),
+        "currentvalue"
+    )
+}
+
+/// zwavejs2mqtt publishes several topics per value: the observable state
+/// (`currentValue`, `level`) plus command mirrors (`targetValue`, `Up`,
+/// `Down`, `restorePrevious`) and write-only parameters (`duration`,
+/// `dimmingDuration`, `sceneId`). Only the observable ones describe a device;
+/// the rest would create duplicate accessories that flap between pending and
+/// actual state.
+fn is_observable_property(property: Option<&str>, key: Option<&str>) -> bool {
+    // `<ch>/44/0/level/<n>` is a configuration-parameter sweep (one topic per
+    // parameter index), not device state.
+    if property.map(|p| p.eq_ignore_ascii_case("level")).unwrap_or(false) && key.is_some() {
+        return false;
+    }
+    match property.map(|p| p.to_ascii_lowercase()) {
+        None => true,
+        Some(p) => matches!(
+            p.as_str(),
+            "currentvalue" | "level" | "value" | "scene" | "state" | "status"
+        ),
+    }
+}
+
+/// The zwavejs2mqtt controller publishes broadcast/metadata placeholders under
+/// a pseudo-node literally named `Broadcast`; they are not devices.
+fn is_pseudo_node(node_name: &str, node_location: Option<&str>) -> bool {
+    let n = node_name.to_ascii_lowercase();
+    let l = node_location.unwrap_or("").to_ascii_lowercase();
+    n == "broadcast" || l == "broadcast" || n == "_clients" || n == "driver"
+}
+
 /// Build the entity that corresponds to an incoming message (both shapes).
 pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) -> Entity {
     let payload = parse_payload(payload);
@@ -665,17 +708,24 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
         state_from_value(&payload.value)
     };
 
-    let id_slug = if parsed.is_old {
-        format!("{domain}.{}", slugify(&node_name))
-    } else {
+    // Entity id: <domain>.<location>_<node>_<channel>[_<property>][_<key>].
+    // The location segment is dropped when it merely repeats the node name
+    // (zwavejs2mqtt's old shape publishes `<loc>/<node>` with both equal), and
+    // generic property names (currentValue/value/level) are omitted so ids stay
+    // stable and readable.
+    let id_slug = {
         let mut parts = Vec::new();
         if let Some(loc) = parsed.node_location.as_deref() {
-            parts.push(slugify(loc));
+            if slugify(loc) != slugify(&node_name) {
+                parts.push(slugify(loc));
+            }
         }
         parts.push(slugify(&node_name));
         parts.push(parsed.channel_id.to_string());
         if let Some(prop) = parsed.property.as_deref() {
-            parts.push(slugify(prop));
+            if !is_generic_property(prop) {
+                parts.push(slugify(prop));
+            }
         }
         if let Some(key) = parsed.property_key.as_deref() {
             parts.push(slugify(key));
@@ -819,22 +869,16 @@ pub async fn run(
                                 None => debug!(topic, "discovery config ignored (unsupported domain or empty payload)"),
                             }
                         } else if let Some(parsed) = parse_topic(&topic, &config.prefix) {
-                            let mut entity = entity_from_topic(&parsed, &payload, &topic);
-                            // A zwavejs2mqtt `targetValue` is a pending set,
-                            // not the observed state: keep `currentValue` as
-                            // the source of truth so the UI does not flap.
-                            if parsed
-                                .property
-                                .as_deref()
-                                .map(|p| p.eq_ignore_ascii_case("targetValue"))
-                                .unwrap_or(false)
+                            if is_pseudo_node(&parsed.node_name, parsed.node_location.as_deref())
+                                || !is_observable_property(
+                                    parsed.property.as_deref(),
+                                    parsed.property_key.as_deref(),
+                                )
                             {
-                                if let Some(prev) = entities.get(&entity.id) {
-                                    if prev.state != EntityState::Unknown {
-                                        entity.state = prev.state;
-                                    }
-                                }
+                                debug!(topic = %topic, "skipping non-device zwave topic");
+                                continue;
                             }
+                            let mut entity = entity_from_topic(&parsed, &payload, &topic);
                             let change = entities.upsert(entity);
                             info!(
                                 entity_id = %change.entity_id,
@@ -954,19 +998,19 @@ mod tests {
     #[test]
     fn classifies_switch_payloads() {
         let e = entity_from_topic(
-            &parse_topic("homeassistant/node_a/node_a/37/0/currentValue", "homeassistant").unwrap(),
+            &parse_topic("homeassistant/node_a/node_a/37/0/value", "homeassistant").unwrap(),
             "ON",
-            "homeassistant/node_a/node_a/37/0/currentValue",
+            "homeassistant/node_a/node_a/37/0/value",
         );
-        assert_eq!(e.id, "switch.node_a");
+        assert_eq!(e.id, "switch.node_a_37_value");
         assert!(matches!(e.state, EntityState::On));
 
         let e2 = entity_from_topic(
-            &parse_topic("homeassistant/node_b/node_b/1/0/currentValue", "homeassistant").unwrap(),
+            &parse_topic("homeassistant/node_b/node_b/1/0/value", "homeassistant").unwrap(),
             "12.5",
-            "homeassistant/node_b/node_b/1/0/currentValue",
+            "homeassistant/node_b/node_b/1/0/value",
         );
-        assert_eq!(e2.id, "sensor.node_b");
+        assert_eq!(e2.id, "sensor.node_b_1_value");
         assert!((e2.attributes["value"].as_f64().unwrap() - 12.5).abs() < 1e-9);
     }
 
@@ -1004,40 +1048,40 @@ mod tests {
 
     #[test]
     fn zwave_command_class_37_is_a_switch() {
-        let p = parse_topic("homeassistant/garage/garage_light/37/0/targetValue", "homeassistant")
+        let p = parse_topic("homeassistant/garage/garage_light/37/0/value", "homeassistant")
             .unwrap();
         let e = entity_from_topic(
             &p,
             r#"{"time":1718000000000,"value":true,"nodeName":"garage_light","nodeLocation":"garage"}"#,
-            "homeassistant/garage/garage_light/37/0/targetValue",
+            "homeassistant/garage/garage_light/37/0/value",
         );
-        assert_eq!(e.id, "switch.garage_garage_light_37_targetvalue");
+        assert_eq!(e.id, "switch.garage_garage_light_37_value");
         assert!(matches!(e.state, EntityState::On));
     }
 
     #[test]
     fn zwave_command_class_38_is_a_dimmable_light() {
-        let p = parse_topic("homeassistant/man_cave/man_cave/38/0/targetValue", "homeassistant")
+        let p = parse_topic("homeassistant/man_cave/man_cave/38/0/currentValue", "homeassistant")
             .unwrap();
         let e = entity_from_topic(
             &p,
             r#"{"time":1718000000000,"value":10,"nodeName":"man cave"}"#,
-            "homeassistant/man_cave/man_cave/38/0/targetValue",
+            "homeassistant/man_cave/man_cave/38/0/currentValue",
         );
-        assert_eq!(e.id, "light.man_cave_man_cave_38_targetvalue");
+        assert_eq!(e.id, "light.man_cave_38");
         assert_eq!(e.attributes["brightness"].as_u64(), Some(10));
     }
 
     #[test]
     fn zwave_command_class_98_is_a_lock() {
-        let p = parse_topic("homeassistant/front_door/front_door/98/0/targetValue", "homeassistant")
+        let p = parse_topic("homeassistant/front_door/front_door/98/0/currentValue", "homeassistant")
             .unwrap();
         let e = entity_from_topic(
             &p,
             r#"{"time":1,"value":"locked","nodeName":"front_door"}"#,
-            "homeassistant/front_door/front_door/98/0/targetValue",
+            "homeassistant/front_door/front_door/98/0/currentValue",
         );
-        assert_eq!(e.id, "lock.front_door_front_door_98_targetvalue");
+        assert_eq!(e.id, "lock.front_door_98");
     }
 
     #[test]

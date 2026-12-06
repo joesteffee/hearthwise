@@ -280,7 +280,7 @@ fn old_shape_topic_parses_unchanged() {
     let entity = entity_from_topic(&parsed, "1", topic);
     // CC 38 is a multilevel switch, so the old shape now lands in the light
     // lane (a dimmer is controllable brightness, not a plain switch).
-    assert_eq!(entity.id, "light.man_cave");
+    assert_eq!(entity.id, "light.man_cave_38");
     assert_eq!(entity.unit, None);
     assert_eq!(entity.state, EntityState::On);
 }
