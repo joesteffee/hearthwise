@@ -198,6 +198,7 @@ async fn run_listener(
         };
         match accepted {
             Ok((stream, peer)) => {
+                tracing::debug!(%peer, "HAP connection accepted");
                 let bridge = bridge.clone();
                 let pairings = pairings.clone();
                 let discovery = discovery.clone();
@@ -596,6 +597,14 @@ async fn dispatch_request(
     subscriptions: &mut HashSet<(u64, u64)>,
 ) -> DispatchResult {
     let (pair_setup, pair_verify) = pair_protocols;
+    tracing::debug!(
+        method = %request.method,
+        target = %request.target,
+        body_len = request.body.len(),
+        tlv_state = ?request_state(&request.body),
+        session_state = ?session.state(),
+        "HAP request"
+    );
     match (
         request.method.as_str(),
         request.target.split('?').next().unwrap_or(""),
