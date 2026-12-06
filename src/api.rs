@@ -57,9 +57,15 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Auth required on /v1/*: accept EITHER the local or the agent tokens.
+///
+/// Credential sources, in order: the `Authorization: Bearer` header (the
+/// original and still primary path) or the `hw_token` session cookie set by
+/// `POST /login` — browsers cannot set headers, so the cookie exists purely
+/// so a logged-in browser can poll the API. The API still answers 401 JSON
+/// (never a redirect); header auth behaves exactly as before.
 async fn require_auth(State(state): State<Arc<AppState>>, req: Request<axum::body::Body>, next: Next) -> Response {
     let headers = req.headers().clone();
-    let token = match extract_bearer(&headers) {
+    let token = match crate::web::session_token(&headers) {
         Some(t) => t,
         None => return (StatusCode::UNAUTHORIZED, Json(json!({"error":"missing Authorization header"}))).into_response(),
     };
@@ -73,7 +79,8 @@ async fn require_auth(State(state): State<Arc<AppState>>, req: Request<axum::bod
     next.run(req).await
 }
 
-/// Agents-only auth for /mcp.
+/// Agents-only auth for /mcp. Header-only on purpose: the browser session
+/// cookie must not unlock an agents-only surface, so no cookie fallback here.
 async fn require_agents_auth(State(state): State<Arc<AppState>>, req: Request<axum::body::Body>, next: Next) -> Response {
     let headers = req.headers().clone();
     let token = match extract_bearer(&headers) {
@@ -104,6 +111,9 @@ struct EntitySummary {
     display_name: String,
     platform: String,
     state: String,
+    /// Last numeric value if the entity carries one (sensor readings); the
+    /// web UI needs it to render sensor cards and total power.
+    value: Option<f64>,
     unit: Option<String>,
     updated_at: String,
 }
@@ -115,6 +125,7 @@ async fn list_entities(State(state): State<Arc<AppState>>) -> Json<Value> {
             display_name: e.display_name.clone(),
             platform: e.platform.to_string(),
             state: e.state.to_string(),
+            value: e.numeric_value(),
             unit: e.unit.clone(),
             updated_at: e.updated_at.clone(),
         }
@@ -329,7 +340,9 @@ pub fn router(
     let mut app: Router<Arc<AppState>> = Router::new()
         .route("/health", get(health_handler))
         .nest("/v1", v1)
-        .merge(alexa);
+        .merge(alexa)
+        // Server-rendered web UI (/, /energy, /automations, /login, /static/*).
+        .merge(crate::web::router(state.clone()));
 
     if let Some(mcp) = mcp_service {
         // /mcp is agents-only: a local token must not unlock it.

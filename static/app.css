@@ -1,0 +1,278 @@
+/* Hearthwise web UI — plain CSS, no framework, no CDN. */
+
+:root {
+  --bg: #14171c;
+  --panel: #1d2129;
+  --panel-2: #232834;
+  --border: #2e3442;
+  --text: #e6e9ef;
+  --muted: #9aa3b2;
+  --accent: #4da3ff;
+  --on: #58c470;
+  --off: #5a6270;
+  --bad: #e5646c;
+  --warn: #e0b34c;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---------- top nav ---------- */
+
+.topnav {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.6rem 1.2rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--text);
+  margin-right: 0.5rem;
+}
+
+.topnav nav { display: flex; gap: 0.9rem; }
+.topnav nav a { color: var(--muted); padding: 0.2rem 0.1rem; }
+.topnav nav a.active { color: var(--text); border-bottom: 2px solid var(--accent); }
+
+.nav-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+
+.conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.conn .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--off);
+  display: inline-block;
+}
+.conn.online .dot { background: var(--on); }
+.conn.offline .dot { background: var(--bad); }
+
+/* ---------- layout ---------- */
+
+main {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 1.2rem;
+}
+
+h1 { font-size: 1.35rem; margin: 0.2rem 0 1rem; }
+h2 { font-size: 1.05rem; margin: 1.4rem 0 0.6rem; color: var(--muted); font-weight: 600; }
+
+.muted { color: var(--muted); }
+.empty { color: var(--muted); font-style: italic; padding: 0.5rem 0; }
+
+/* ---------- dashboard cards ---------- */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 0.6rem;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.7rem 0.8rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+button.card:hover { border-color: var(--accent); }
+button.card:active { background: var(--panel-2); }
+button.card:disabled { opacity: 0.6; cursor: wait; }
+
+.card.readonly { cursor: default; }
+
+.card .card-name { font-weight: 600; }
+.card .card-state { color: var(--muted); font-size: 0.9rem; }
+.card.is-on { border-color: var(--on); }
+.card.is-on .card-state { color: var(--on); }
+
+/* ---------- generic panels / controls ---------- */
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+
+.controls label { color: var(--muted); margin-right: 0.3rem; }
+
+select, input[type="text"], input[type="password"] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+  max-width: 320px;
+}
+
+button, .btn {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.9rem;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover, .btn:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.6; cursor: wait; }
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0b1220;
+  font-weight: 600;
+}
+
+/* ---------- stat cards (energy) ---------- */
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+
+.stat {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.8rem 1rem;
+}
+.stat .stat-label { color: var(--muted); font-size: 0.85rem; }
+.stat .stat-value { font-size: 1.5rem; font-weight: 700; margin-top: 0.2rem; }
+.stat .stat-unit { font-size: 0.9rem; color: var(--muted); font-weight: 400; }
+
+/* ---------- charts ---------- */
+
+.chart-box { margin-bottom: 1.4rem; }
+.chart-box h2 { margin-bottom: 0.4rem; }
+.chart-box svg { width: 100%; height: auto; display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.chart-msg { color: var(--muted); font-style: italic; padding: 0.6rem 0.2rem; }
+
+.chart-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+.chart-axis { stroke: var(--border); stroke-width: 1; }
+.chart-label { fill: var(--muted); font-size: 11px; }
+
+/* ---------- automations ---------- */
+
+.automation-list { list-style: none; margin: 0; padding: 0; }
+
+.automation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.7rem 0.9rem;
+  margin-bottom: 0.6rem;
+}
+
+.automation .auto-main { flex: 1 1 320px; min-width: 0; }
+.automation .auto-detail { color: var(--muted); font-size: 0.88rem; overflow-wrap: anywhere; }
+
+.badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  border-radius: 999px;
+  padding: 0.05rem 0.55rem;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  vertical-align: middle;
+  margin-left: 0.4rem;
+}
+.badge.enabled { color: var(--on); border-color: var(--on); }
+.badge.disabled { color: var(--warn); border-color: var(--warn); }
+
+.run-result { font-size: 0.88rem; color: var(--muted); }
+.run-result.good { color: var(--on); }
+.run-result.warn { color: var(--warn); }
+.run-result.bad { color: var(--bad); }
+
+/* ---------- login ---------- */
+
+.login-wrap {
+  max-width: 380px;
+  margin: 12vh auto 0;
+  padding: 0 1rem;
+}
+
+.login-wrap .panel { padding: 1.4rem; }
+.login-wrap h1 { margin-bottom: 0.4rem; }
+
+.login-form { display: flex; flex-direction: column; gap: 0.7rem; margin-top: 0.8rem; }
+.login-form label { color: var(--muted); font-size: 0.9rem; }
+.login-form input { width: 100%; }
+
+.error {
+  color: var(--bad);
+  background: rgba(229, 100, 108, 0.08);
+  border: 1px solid var(--bad);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.9rem;
+}
+
+/* inline logout form in the nav */
+.logout-form { display: inline; margin: 0; }
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+}
+.link-btn:hover { color: var(--text); }
