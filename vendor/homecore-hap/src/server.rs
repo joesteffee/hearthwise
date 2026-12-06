@@ -1157,7 +1157,10 @@ fn service_type(kind: HapAccessoryType) -> &'static str {
         HapAccessoryType::HumiditySensor => "82",
         HapAccessoryType::LeakSensor => "83",
         HapAccessoryType::ContactSensor => "80",
-        HapAccessoryType::Door => "81",
+        // CurrentDoorState (E) / TargetDoorState (32) belong to the
+        // GarageDoorOpener service (41), not the Door service (81) whose
+        // position characteristics are 6C/6D/72.
+        HapAccessoryType::Door => "41",
         HapAccessoryType::Lock => "45",
         HapAccessoryType::SecuritySystem => "7E",
     }
@@ -1609,6 +1612,59 @@ mod tests {
         // per-characteristic result, even for subscription-only requests.
         assert_eq!(response.response.status, 207);
         assert!(subscriptions.contains(&(2, 8)));
+    }
+
+    #[test]
+    fn accessories_advertise_write_permission_only_for_writable_characteristics() {
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        let door_id = EntityId::parse("cover.leftgarage").unwrap();
+        bridge
+            .add_accessory(
+                &door_id,
+                &State::new(
+                    door_id.clone(),
+                    "closed",
+                    json!({"device_class": "garage"}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+        let sensor_id = EntityId::parse("binary_sensor.leftgarage").unwrap();
+        bridge
+            .add_accessory(
+                &sensor_id,
+                &State::new(
+                    sensor_id.clone(),
+                    "off",
+                    json!({"device_class": "motion"}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+
+        let body = accessories_json(&bridge);
+        let mut writable = Vec::new();
+        let mut read_only = Vec::new();
+        for accessory in body["accessories"].as_array().unwrap() {
+            for service in accessory["services"].as_array().unwrap() {
+                for characteristic in service["characteristics"].as_array().unwrap() {
+                    let perms = characteristic["perms"].as_array().unwrap();
+                    if perms.iter().any(|p| p == "pw") {
+                        writable.push(characteristic["type"].as_str().unwrap().to_owned());
+                    } else {
+                        read_only.push(characteristic["type"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        assert!(writable.contains(&"32".to_string()), "target door state must be writable");
+        assert!(!read_only.is_empty());
+        assert!(!writable.contains(&"E".to_string()), "current door state must stay read-only");
+        assert!(!writable.contains(&"22".to_string()), "motion detected must stay read-only");
     }
 
     #[tokio::test]
