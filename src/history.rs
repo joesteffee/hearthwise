@@ -103,6 +103,38 @@ impl HistoryRecorder {
         }
     }
 
+    /// Roll the previous hour's raw samples into `metric_rollups` so
+    /// `/v1/metrics` has real aggregates instead of an empty series.
+    pub fn rollup_previous_hour(&self) -> anyhow::Result<usize> {
+        let now = OffsetDateTime::now_utc();
+        let end = now.replace_minute(0).unwrap_or(now).replace_second(0).unwrap_or(now);
+        let start = end - time::Duration::hours(1);
+        let start_ts = start.format(&Rfc3339)?;
+        let end_ts = end.format(&Rfc3339)?;
+        let bucket = start.format(&Rfc3339)?;
+
+        let mut written = 0;
+        let entities: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            db.entities_with_samples(&start_ts, &end_ts)?
+        };
+        for entity_id in entities {
+            let stats = {
+                let db = self.db.lock().unwrap();
+                db.history_stats(&entity_id, &start_ts, &end_ts)?
+            };
+            if stats.samples == 0 {
+                continue;
+            }
+            let db = self.db.lock().unwrap();
+            db.insert_rollup(&bucket, &entity_id, "mean", stats.mean)?;
+            db.insert_rollup(&bucket, &entity_id, "min", stats.min)?;
+            db.insert_rollup(&bucket, &entity_id, "max", stats.max)?;
+            written += 3;
+        }
+        Ok(written)
+    }
+
     /// Consume the entity broadcast stream forever.
     pub async fn spawn(self: Arc<Self>) {
         let mut rx = self.entities.subscribe();
@@ -125,7 +157,20 @@ impl HistoryRecorder {
                 },
                 _ = ticker.tick() => {
                     let pruned = self.prune();
-                    info!(rows_written = written, pruned, raw_days = self.raw_days, "history maintenance");
+                    let rolled = match self.rollup_previous_hour() {
+                        Ok(n) => n,
+                        Err(e) => {
+                            warn!("history rollup failed: {e:#}");
+                            0
+                        }
+                    };
+                    info!(
+                        rows_written = written,
+                        pruned,
+                        rollups = rolled,
+                        raw_days = self.raw_days,
+                        "history maintenance"
+                    );
                 }
             }
         }
@@ -238,5 +283,59 @@ mod tests {
         assert!(parse_range("0h").is_none());
         assert!(parse_range("6").is_none());
         assert!(parse_range("6y").is_none());
+    }
+}
+
+#[cfg(test)]
+mod rollup_tests {
+    use super::*;
+    use crate::entities::{Entity, EntityPlatform};
+    use serde_json::json;
+
+    fn harness() -> HistoryRecorder {
+        let dir = std::env::temp_dir().join(format!(
+            "hearthwise-rollup-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Mutex::new(Db::open(&dir.join("test.db")).unwrap()));
+        let entities = Arc::new(Entities::new());
+        let mut entity = Entity::new("sensor.kitchen_power", "Kitchen Power", EntityPlatform::Mqtt);
+        entity.unit = Some("W".into());
+        entity.attributes = json!({"value": 1.0});
+        entities.upsert(entity);
+        HistoryRecorder::new(db, entities, 13)
+    }
+
+    #[test]
+    fn previous_hour_is_averaged_into_rollups() {
+        let recorder = harness();
+        let now = OffsetDateTime::now_utc();
+        // Two samples inside the hour that just ended.
+        let end = now.replace_minute(0).unwrap().replace_second(0).unwrap();
+        for (offset, value) in [(30 * 60, "10.0"), (45 * 60, "20.0")] {
+            let ts = (end - time::Duration::seconds(offset))
+                .format(&Rfc3339)
+                .unwrap();
+            recorder
+                .db
+                .lock()
+                .unwrap()
+                .insert_state(&ts, "sensor.kitchen_power", value, Some("W"))
+                .unwrap();
+        }
+
+        let written = recorder.rollup_previous_hour().unwrap();
+        assert_eq!(written, 3, "mean/min/max per entity");
+
+        let rows = recorder
+            .db
+            .lock()
+            .unwrap()
+            .query_rollups("sensor.kitchen_power", "mean", "1970-01-01T00:00:00Z", "2999-12-31T23:59:59Z")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].value - 15.0).abs() < 1e-9);
     }
 }

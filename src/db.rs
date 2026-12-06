@@ -30,6 +30,14 @@ pub struct EntityRow {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HistoryStats {
+    pub samples: u64,
+    pub mean: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryRow {
     pub ts: String,
@@ -174,6 +182,50 @@ impl Db {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Total state rows — used by /v1/health to prove the db really answers.
+    pub fn record_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count = conn.query_row("SELECT COUNT(*) FROM state_history", [], |r| r.get(0))?;
+        Ok(count)
+    }
+
+    /// Distinct entity ids that recorded a numeric sample inside a window.
+    pub fn entities_with_samples(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT entity_id FROM state_history WHERE ts >= ?1 AND ts < ?2 ORDER BY entity_id",
+        )?;
+        let rows = stmt
+            .query_map(params![from, to], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// (bucket_ts, mean, min, max, sample_count) for one entity over a window.
+    pub fn history_stats(&self, entity_id: &str, from: &str, to: &str) -> Result<HistoryStats> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT value FROM state_history WHERE entity_id = ?1 AND ts >= ?2 AND ts < ?3",
+        )?;
+        let values = stmt
+            .query_map(params![entity_id, from, to], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let numbers: Vec<f64> = values.iter().filter_map(|v| v.parse::<f64>().ok()).collect();
+        if numbers.is_empty() {
+            return Ok(HistoryStats::default());
+        }
+        let sum: f64 = numbers.iter().sum();
+        let mean = sum / numbers.len() as f64;
+        let min = numbers.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = numbers.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        Ok(HistoryStats {
+            samples: numbers.len() as u64,
+            mean,
+            min,
+            max,
+        })
     }
 
     pub fn query_rollups(&self, entity_id: &str, metric: &str, from: &str, to: &str) -> Result<Vec<RollupRow>> {

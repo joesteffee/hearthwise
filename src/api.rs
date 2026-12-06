@@ -288,10 +288,11 @@ async fn metrics_handler(State(state): State<Arc<AppState>>, Query(q): Query<Met
 }
 
 async fn full_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    // Real check: the db answers a count query. The entity registry is
+    // in-memory, so `all_entities()` being empty said nothing about health.
     let db_ok = {
         let db = state.db.lock().unwrap();
-        let all = db.all_entities().unwrap_or_default();
-        !all.is_empty()
+        db.record_count().is_ok()
     };
     Json(json!({
         "status": "ok",
