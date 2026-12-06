@@ -23,7 +23,7 @@ pub struct HapServiceRecord {
     pub category: u16,
     /// Whether a controller pairing already exists.
     pub paired: bool,
-    /// Setup-hash TXT value: base64(sha256(salt || verifier)[:4]).
+    /// Setup-hash TXT value: `base64(sha256(setup_id || device_id)[:4])`.
     ///
     /// The Home app uses this to bind the QR setup-id to this accessory.
     /// Without it the QR scan cannot match and shows "setup code is incorrect".
@@ -104,9 +104,9 @@ impl HapServiceRecord {
     /// Standard HAP Bonjour TXT keys.
     ///
     /// The "sh" (setup-hash) key is included when `setup_hash` is set.
-    /// The setup-hash is NOT a secret — it is a one-way hash of the SRP
-    /// salt+verifier used by the Home app to match QR setup-ids to the
-    /// accessory.  Raw setup codes and controller data are never included.
+    /// The setup-hash is NOT a secret — it is a one-way hash of the setup-id
+    /// and device-id used by the Home app to match a QR payload to an
+    /// accessory. Raw setup codes and controller data are never included.
     pub fn txt_records(&self) -> Vec<(String, String)> {
         let mut records = vec![
             ("c#".into(), self.configuration_number.to_string()),

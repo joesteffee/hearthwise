@@ -933,11 +933,18 @@ pub async fn run(
                             }
                             let mut entity = entity_from_topic(&parsed, &payload, &topic);
                             let change = entities.upsert(entity);
-                            info!(
-                                entity_id = %change.entity_id,
-                                channel_id = parsed.channel_id,
-                                "upserted entity from mqtt"
-                            );
+                            // Meters publish several times a second; only a
+                            // real transition is worth an info line.
+                            if change.old != change.new {
+                                info!(
+                                    entity_id = %change.entity_id,
+                                    from = %change.old,
+                                    to = %change.new,
+                                    "mqtt state change"
+                                );
+                            } else {
+                                debug!(entity_id = %change.entity_id, "mqtt state unchanged");
+                            }
                         }
                     }
                     Ok(_) => { /* other events ignored */ }

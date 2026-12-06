@@ -860,13 +860,22 @@ fn accessories_json(bridge: &HapBridge) -> Value {
     for (aid, accessory) in accessories {
         let mut characteristics = Vec::new();
         for (index, (kind, value)) in accessory.mapping.characteristics.iter().enumerate() {
-            characteristics.push(json!({
+            let mut characteristic = json!({
                 "iid": 8 + index as u64,
                 "type": characteristic_type(*kind),
                 "perms": if is_writable(*kind) { vec!["pr", "pw", "ev"] } else { vec!["pr", "ev"] },
                 "format": characteristic_format(value),
                 "value": characteristic_value(value),
-            }));
+            });
+            // Writable numeric characteristics need their range so the Home
+            // app can render a slider/switch; iOS rejects a writable uint8
+            // without bounds.
+            if let Some((min, max, step)) = characteristic_limits(*kind) {
+                characteristic["minValue"] = json!(min);
+                characteristic["maxValue"] = json!(max);
+                characteristic["minStep"] = json!(step);
+            }
+            characteristics.push(characteristic);
         }
         output.push(json!({
             "aid": aid,
@@ -1137,6 +1146,17 @@ fn is_writable(kind: HapCharacteristic) -> bool {
             | HapCharacteristic::TargetDoorState
             | HapCharacteristic::LockTargetState
     )
+}
+
+/// `(minValue, maxValue, minStep)` for the writable numeric characteristics.
+fn characteristic_limits(kind: HapCharacteristic) -> Option<(u64, u64, u64)> {
+    match kind {
+        HapCharacteristic::Brightness => Some((0, 100, 1)),
+        HapCharacteristic::TargetDoorState | HapCharacteristic::LockTargetState => {
+            Some((0, 1, 1))
+        }
+        _ => None,
+    }
 }
 
 fn characteristic_format(value: &HapCharacteristicValue) -> &'static str {
