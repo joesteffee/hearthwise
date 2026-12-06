@@ -1004,6 +1004,16 @@ fn characteristics_write_response(
             continue;
         };
 
+        if !is_writable(*characteristic) {
+            tracing::debug!(
+                entity = %accessory.entity_id,
+                ?characteristic,
+                "HAP write to a read-only characteristic refused"
+            );
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70404}));
+            continue;
+        }
+
         let Some(sink) = write_sink else {
             tracing::debug!(
                 entity = %accessory.entity_id,
@@ -1595,8 +1605,92 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(response.response.status, 204);
+        // HAP answers PUT /characteristics with 207 Multi-Status carrying a
+        // per-characteristic result, even for subscription-only requests.
+        assert_eq!(response.response.status, 207);
         assert!(subscriptions.contains(&(2, 8)));
+    }
+
+    #[tokio::test]
+    async fn characteristic_writes_reach_the_sink_and_report_status() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingSink(StdMutex<Vec<(String, HapCharacteristic, Value)>>);
+        impl CharacteristicWriteSink for RecordingSink {
+            fn write(&self, write: &CharacteristicWrite) -> Result<(), HapError> {
+                self.0.lock().unwrap().push((
+                    write.entity_id.clone(),
+                    write.characteristic,
+                    write.value.clone(),
+                ));
+                Ok(())
+            }
+        }
+
+        // A switch is writable; the occupancy-sensor fixture is read-only.
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        let switch_id = EntityId::parse("switch.garage").unwrap();
+        bridge
+            .add_accessory(
+                &switch_id,
+                &State::new(
+                    switch_id.clone(),
+                    "off",
+                    json!({"device_class": "switch"}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let pairings = Arc::new(
+            PairingStore::create(
+                directory.path().join("pairings.json"),
+                SetupCode::parse("518-26-003").unwrap(),
+                Some("AA:BB:CC:DD:EE:FF".into()),
+            )
+            .unwrap(),
+        );
+        let mut session = Session::authenticated_for_test(true);
+        let mut pair_setup = PairSetup::new(pairings.clone());
+        let mut pair_verify = PairVerify::new(pairings.clone());
+        let discovery = DiscoveryState {
+            advertiser: Arc::new(NullAdvertiser),
+            record: Mutex::new(bridge.service_record.clone()),
+        };
+        let mut subscriptions = HashSet::new();
+        let recorder = Arc::new(RecordingSink(StdMutex::new(Vec::new())));
+        let sink: Arc<dyn CharacteristicWriteSink> = recorder.clone();
+
+        let response = dispatch_request(
+            Request {
+                method: "PUT".into(),
+                target: "/characteristics".into(),
+                body: br#"{"characteristics":[{"aid":2,"iid":8,"value":true}]}"#.to_vec(),
+                connection_close: false,
+            },
+            &mut session,
+            (&mut pair_setup, &mut pair_verify),
+            &bridge,
+            &pairings,
+            &discovery,
+            &mut subscriptions,
+            Some(&sink),
+        )
+        .await;
+
+        assert_eq!(response.response.status, 207);
+        let body: Value = serde_json::from_slice(&response.response.body).unwrap();
+        assert_eq!(body["characteristics"][0]["status"], 0);
+
+        let recording = recorder.0.lock().unwrap();
+        assert_eq!(recording.len(), 1);
+        assert_eq!(recording[0].0, "switch.garage");
+        assert_eq!(recording[0].1, HapCharacteristic::On);
+        assert_eq!(recording[0].2, Value::Bool(true));
     }
 
     #[tokio::test]
