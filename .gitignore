@@ -1,4 +1,5 @@
 /target
+vendor/*/target/
 /data
 *.db
 *.db-journal
