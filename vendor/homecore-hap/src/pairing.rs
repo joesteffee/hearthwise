@@ -324,17 +324,18 @@ impl PairingStore {
         Ok(!self.read_state()?.controllers.is_empty())
     }
 
-    /// Compute the HAP "sh" setup-hash TXT value: base64(sha256(salt || verifier)[:4]).
+    /// Compute the HAP "sh" setup-hash TXT value.
     ///
-    /// This is the value the Home app uses to match the QR setup-id to this
-    /// accessory.  Without it, the QR scan cannot bind the setup-id and the
-    /// user sees "setup code is incorrect" even when the code is right.
-    pub fn setup_hash(&self) -> Result<String, HapError> {
+    /// HAP spec (mDNS TXT record): `sh = Base64(SHA-256(SetupID || DeviceID))[0..4]`.
+    /// The Home app uses it to bind the scanned QR setup-id to this accessory;
+    /// if it does not match, iOS refuses the accessory even when the code is
+    /// correct.
+    pub fn setup_hash(&self, setup_id: &str) -> Result<String, HapError> {
         use base64::Engine;
-        let (salt, verifier) = self.setup_record()?;
+        let device_id = self.accessory_id()?;
         let mut hasher = Sha256::new();
-        hasher.update(&salt);
-        hasher.update(&verifier);
+        hasher.update(setup_id.as_bytes());
+        hasher.update(device_id.as_bytes());
         let digest = hasher.finalize();
         Ok(base64::engine::general_purpose::STANDARD.encode(&digest[..4]))
     }
@@ -726,9 +727,56 @@ mod tests {
         );
     }
 
+    /// HAP clients feed the eight setup-code digits into SRP; the dashed
+    /// display form is never the password. If the stored verifier is derived
+    /// from the dashed string, every real controller gets
+    /// TLV_ERROR_AUTHENTICATION on M3 (iOS: "The setup code is incorrect").
     #[test]
-    fn prohibited_setup_codes_are_rejected_and_debug_is_redacted() {
-        assert!(SetupCode::parse("111-11-111").is_err());
+    fn srp_verifier_matches_hap_client_digits_not_dashed_display_form() {
+        use srp::ClientG3072;
+        let code = SetupCode::parse("735-28-196").unwrap();
+        assert_eq!(&code.digits(), b"73528196");
+        let salt = [7u8; 16];
+        let client = ClientG3072::<Sha512>::new();
+        let from_digits = client.compute_verifier(SRP_USERNAME, &code.digits(), &salt);
+        let from_dashed = client.compute_verifier(SRP_USERNAME, code.as_bytes(), &salt);
+        assert_ne!(from_digits, from_dashed);
+        // new_state must use the digit form, exactly like a real controller does
+        let directory = tempfile::tempdir().unwrap();
+        let store = PairingStore::create(
+            directory.path().join("pairings.json"),
+            code,
+            Some("AA:BB:CC:DD:EE:FF".into()),
+        )
+        .unwrap();
+        let (stored_salt, stored_verifier) = store.setup_record().unwrap();
+        let expected = client.compute_verifier(SRP_USERNAME, b"73528196", &stored_salt);
+        assert_eq!(stored_verifier, expected);
+    }
+
+    /// HAP defines the mDNS `sh` value as Base64(SHA-256(SetupID||DeviceID))[0..4].
+    /// A wrong `sh` makes the Home app reject the accessory even with a valid code.
+    #[test]
+    fn setup_hash_is_sha256_of_setup_id_then_device_id() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let directory = tempfile::tempdir().unwrap();
+        let store = PairingStore::create(
+            directory.path().join("pairings.json"),
+            SetupCode::parse("518-26-003").unwrap(),
+            Some("AA:BB:CC:DD:EE:FF".into()),
+        )
+        .unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"HOME");
+        hasher.update(b"AA:BB:CC:DD:EE:FF");
+        let expected = base64::engine::general_purpose::STANDARD.encode(&hasher.finalize()[..4]);
+        assert_eq!(store.setup_hash("HOME").unwrap(), expected);
+        assert_eq!(expected.len(), 8);
+    }
+
+    #[test]
+    fn prohibited_setup_codes_are_rejected_and_debug_is_redacted() {        assert!(SetupCode::parse("111-11-111").is_err());
         assert!(SetupCode::parse("123-45-678").is_err());
         let code = SetupCode::parse("518-26-003").unwrap();
         assert_eq!(format!("{code:?}"), "SetupCode([REDACTED])");

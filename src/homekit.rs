@@ -35,6 +35,10 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::entities::{Entity, EntityState, Entities, StateChange};
 
+/// Default HAP setup-id carried in the QR payload. Must be the same value used
+/// when generating the QR code (scripts/gen-homekit-qr.js).
+pub const DEFAULT_SETUP_ID: &str = "HOME";
+
 pub struct HomeKitHandle {
     pub server: HapServerHandle,
     pub setup_code: Option<String>,
@@ -206,14 +210,24 @@ pub async fn start_homekit(
         .accessory_id()
         .context("accessory_id from pairing store")?;
 
-    // Compute the setup-hash for the mDNS "sh" TXT field.  This is required
-    // for the Home app to bind the QR setup-id to this accessory; without it
-    // the user sees "setup code is incorrect" even when the code is right.
+    // Compute the setup-hash for the mDNS "sh" TXT field.  HAP defines it as
+    // Base64(SHA-256(SetupID || DeviceID))[0..4].  The setup-id is the 4-char
+    // string carried in the QR payload, so without a deterministic one the QR
+    // cannot bind to this accessory.
+    let setup_id = std::env::var("HEARTHWISE_HOMEKIT_SETUP_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SETUP_ID.to_string());
+    if setup_id.len() != 4 || !setup_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        anyhow::bail!(
+            "HEARTHWISE_HOMEKIT_SETUP_ID must be 4 alphanumeric characters, got {setup_id:?}"
+        );
+    }
     let setup_hash = provisioning
         .store
-        .setup_hash()
+        .setup_hash(&setup_id)
         .context("computing homekit setup-hash for mDNS advertisement")?;
-    info!("homekit: setup-hash (sh) = {setup_hash}");
+    info!("homekit: setup-id {setup_id} setup-hash (sh) = {setup_hash}");
 
     let record = HapServiceRecord::bridge_with_setup_hash(
         &config.homekit.service_name,
