@@ -630,6 +630,49 @@ fn is_pseudo_node(node_name: &str, node_location: Option<&str>) -> bool {
     n == "broadcast" || l == "broadcast" || n == "_clients" || n == "driver"
 }
 
+/// Domain-aware state mapping. A numeric payload is only "on"/"off" for
+/// actors: a dimmer at level 10 is on, not unknown (HAP would otherwise show
+/// the accessory as unresponsive).
+fn state_from_value_for_domain(value: &Value, domain: &str) -> EntityState {
+    if matches!(domain, "light" | "switch" | "fan") {
+        if let Some(n) = value.as_f64() {
+            return if n > 0.0 { EntityState::On } else { EntityState::Off };
+        }
+    }
+    state_from_value(value)
+}
+
+/// Interpret a discovery state payload through the config's own vocabulary
+/// (`payload_on`/`payload_off`, `payload_open`/`payload_close`). A ratgdo
+/// obstruction sensor reports "clear"/"obstructed", which generic on/off
+/// parsing would call unknown.
+fn state_from_discovery_payload(value: &Value, config: &Value) -> EntityState {
+    let text = match value {
+        Value::String(s) => s.to_ascii_lowercase(),
+        Value::Number(_) => return state_from_value(value),
+        Value::Bool(b) => return if *b { EntityState::On } else { EntityState::Off },
+        _ => String::new(),
+    };
+    let matches = |key: &str, default: &str| {
+        config
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or(default)
+            .eq_ignore_ascii_case(&text)
+    };
+    if matches("payload_on", "on")
+        || matches("payload_open", "open")
+        || matches("payload_off", "")
+        || matches("payload_close", "")
+    {
+        if matches("payload_off", "off") || matches("payload_close", "close") {
+            return EntityState::Off;
+        }
+        return EntityState::On;
+    }
+    state_from_value(value)
+}
+
 /// Build the entity that corresponds to an incoming message (both shapes).
 pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) -> Entity {
     let payload = parse_payload(payload);
@@ -698,14 +741,16 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
         .or_else(|| parsed.node_location.clone());
 
     let state = if parsed.is_old {
-        // Old behavior: exact payload heuristic.
+        // Old-shape payload heuristic — but a dimmer reports its level as a
+        // bare number ("10"), which the string list does not match, so actors
+        // fall back to the domain-aware numeric reading.
         match payload.text.to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "open" | "unlock" => EntityState::On,
             "off" | "0" | "false" | "closed" | "lock" => EntityState::Off,
-            _ => EntityState::Unknown,
+            _ => state_from_value_for_domain(&payload.value, domain),
         }
     } else {
-        state_from_value(&payload.value)
+        state_from_value_for_domain(&payload.value, domain)
     };
 
     // Entity id: <domain>.<location>_<node>_<channel>[_<property>][_<key>].
@@ -818,7 +863,15 @@ pub async fn run(
                         if let Some(entity_id) = state_topics.get(&topic).cloned() {
                             if let Some(mut entity) = entities.get(&entity_id) {
                                 let parsed = parse_payload(&payload);
-                                entity.state = state_from_value(&parsed.value);
+                                // Discovery state topics use the config's own
+                                // vocabulary (payload_on/off, payload_open/close),
+                                // so "clear"/"obstructed" map correctly.
+                                let config = entity
+                                    .attributes
+                                    .get("config")
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                entity.state = state_from_discovery_payload(&parsed.value, &config);
                                 entity.attributes["raw"] = Value::String(payload.clone());
                                 entity.attributes["value"] = parsed.value.clone();
                                 let change = entities.upsert(entity);
@@ -1082,6 +1135,37 @@ mod tests {
             "homeassistant/front_door/front_door/98/0/currentValue",
         );
         assert_eq!(e.id, "lock.front_door_98");
+    }
+
+    #[test]
+    fn dimmer_level_above_zero_reads_as_on() {
+        let p = parse_topic("homeassistant/man_cave/man_cave/38/0/currentValue", "homeassistant")
+            .unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":10,"nodeName":"man cave"}"#,
+            "homeassistant/man_cave/man_cave/38/0/currentValue",
+        );
+        assert_eq!(e.id, "light.man_cave_38");
+        assert!(matches!(e.state, EntityState::On), "level 10 must be on");
+    }
+
+    #[test]
+    fn discovery_state_uses_payload_vocabulary() {
+        let config = serde_json::json!({"payload_on": "obstructed", "payload_off": "clear"});
+        assert!(matches!(
+            state_from_discovery_payload(&Value::String("obstructed".into()), &config),
+            EntityState::On
+        ));
+        assert!(matches!(
+            state_from_discovery_payload(&Value::String("clear".into()), &config),
+            EntityState::Off
+        ));
+        let door = serde_json::json!({"payload_open": "open", "payload_close": "close"});
+        assert!(matches!(
+            state_from_discovery_payload(&Value::String("closed".into()), &door),
+            EntityState::Off
+        ));
     }
 
     #[test]
