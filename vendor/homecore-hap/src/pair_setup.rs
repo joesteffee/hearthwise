@@ -180,6 +180,70 @@ impl PairSetup {
                 ))
             }
             Err(_) => {
+                // Diagnostic: if the operator supplied the setup code in the
+                // environment, retry the same M3 against verifiers built from
+                // the other plausible encodings of that code. This answers the
+                // only question that matters when a real controller fails here
+                // — is our stored verifier built from the same string the
+                // controller used as its SRP password? — without guessing.
+                // Nothing about the outcome changes: it is still a failure.
+                if let Ok(raw) = std::env::var("HEARTHWISE_HOMEKIT_SETUP_CODE") {
+                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                    let mut candidates = vec![
+                        ("digits", digits.clone()),
+                        ("dashed", raw.trim().to_string()),
+                    ];
+                    if digits.len() == 8 {
+                        candidates.push((
+                            "dashed-4-4",
+                            format!("{}-{}", &digits[..4], &digits[4..]),
+                        ));
+                    }
+                    if let (Ok(client_public), Ok(client_proof)) = (
+                        required_bounded(tlv, TLV_PUBLIC_KEY, 384, 384, "SRP public key"),
+                        required_bounded(tlv, TLV_PROOF, 64, 64, "SRP proof"),
+                    ) {
+                        // `salt`, `A`, `B` and `M1` are all wire-visible to the
+                        // controller (B was sent in M2), so logging them is not
+                        // a new disclosure. Together they let a failed attempt
+                        // be re-derived offline against any candidate password.
+                        let hex = |bytes: &[u8]| {
+                            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        };
+                        let server_b = ServerG3072::<Sha512>::new_with_options(false)
+                            .compute_public_ephemeral(&server_secret, &verifier);
+                        tracing::debug!(
+                            salt = %hex(&salt),
+                            a = %hex(client_public),
+                            b = %hex(&server_b),
+                            m1 = %hex(client_proof),
+                            "SRP M3 wire material"
+                        );
+                        for (label, candidate) in candidates {
+                            let verifier_candidate = srp::ClientG3072::<Sha512>::new()
+                                .compute_verifier(SRP_USERNAME, candidate.as_bytes(), &salt);
+                            for g_no_pad in [false, true] {
+                                let server = ServerG3072::<Sha512>::new_with_options(g_no_pad);
+                                let Ok(state) = server.process_reply(
+                                    SRP_USERNAME,
+                                    &salt,
+                                    &server_secret,
+                                    &verifier_candidate,
+                                    client_public,
+                                ) else {
+                                    continue;
+                                };
+                                if state.verify_client(client_proof).is_ok() {
+                                    tracing::warn!(
+                                        encoding = label,
+                                        g_no_pad,
+                                        "SRP M3 rejected on the stored verifier but MATCHED a candidate encoding — the stored verifier was built from a different string than the controller uses"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 self.store.record_pair_setup_failure();
                 self.release_slot();
                 Ok(response(
