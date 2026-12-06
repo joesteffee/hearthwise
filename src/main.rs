@@ -10,6 +10,7 @@ use hearthwise::alexa;
 use hearthwise::config;
 use hearthwise::db;
 use hearthwise::entities;
+use hearthwise::history;
 use hearthwise::homekit;
 use hearthwise::mcp;
 use hearthwise::mqtt;
@@ -118,6 +119,17 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         let scheduler = automations.clone();
         tokio::spawn(async move { scheduler.spawn_scheduler().await });
     }
+
+    // History recorder: the registry is in-memory, so state is persisted here.
+    let recorder = std::sync::Arc::new(history::HistoryRecorder::new(
+        db.clone(),
+        entities.clone(),
+        config.history.raw_days,
+    ));
+    tokio::spawn({
+        let recorder = recorder.clone();
+        async move { recorder.spawn().await }
+    });
 
     // HomeKit (optional)
     let homekit_status = Arc::new(std::sync::RwLock::new("disabled".to_string()));

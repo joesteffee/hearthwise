@@ -135,6 +135,21 @@ impl Db {
         Ok(())
     }
 
+    /// Most recent row for an entity, used to collapse repeated readings.
+    pub fn latest_history(&self, entity_id: &str) -> Result<Option<HistoryRow>> {
+        self.latest_state(entity_id)
+    }
+
+    /// Delete raw rows older than `cutoff` (RFC3339). Returns rows removed.
+    pub fn delete_history_before(&self, cutoff: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let removed = conn.execute(
+            "DELETE FROM state_history WHERE ts < ?1",
+            params![cutoff],
+        )?;
+        Ok(removed)
+    }
+
     pub fn insert_rollup(&self, ts: &str, entity_id: &str, metric: &str, value: f64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

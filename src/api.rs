@@ -13,6 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use serde_json::{json, Value};
 
 use crate::automations::{Automations, RunOutcome};
@@ -188,6 +189,7 @@ async fn run_automation(
 struct HistoryQuery {
     from: Option<String>,
     to: Option<String>,
+    range: Option<String>,
     granularity: Option<String>,
 }
 
@@ -196,8 +198,28 @@ async fn history_handler(
     Path(id): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> Response {
-    let from = q.from.unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
-    let to = q.to.unwrap_or_else(|| "2999-12-31T23:59:59Z".into());
+    // `range=6h` is a shorthand for `from = now - 6h`; an explicit `from`
+    // always wins so callers can page through history.
+    let now = OffsetDateTime::now_utc();
+    let from = match (q.from, q.range.as_deref()) {
+        (Some(from), _) => from,
+        (None, Some(range)) => match crate::history::parse_range(range) {
+            Some(seconds) => (now - time::Duration::seconds(seconds))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into()),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"range must look like 15m, 6h, 13d or 1w"})),
+                )
+                    .into_response()
+            }
+        },
+        (None, None) => "1970-01-01T00:00:00Z".into(),
+    };
+    let to = q
+        .to
+        .unwrap_or_else(|| now.format(&time::format_description::well_known::Rfc3339).unwrap_or_else(|_| "2999-12-31T23:59:59Z".into()));
     let granularity = q.granularity.unwrap_or_else(|| "raw".into());
     if granularity != "raw" && granularity != "hour" && granularity != "day" {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"granularity must be raw|hour|day"}))).into_response();

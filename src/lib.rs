@@ -9,6 +9,7 @@ pub mod alexa;
 pub mod config;
 pub mod db;
 pub mod entities;
+pub mod history;
 pub mod homekit;
 pub mod mcp;
 pub mod mqtt;
