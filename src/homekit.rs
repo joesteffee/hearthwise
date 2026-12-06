@@ -371,7 +371,14 @@ pub async fn start_homekit(
             max_connections: 32,
             max_header_bytes: 16384,
             max_body_bytes: 65536,
-            request_timeout: Duration::from_secs(10),
+            // The M2→M3 gap is NOT bounded by network latency: the controller
+            // computes a 3072-bit modular exponentiation before sending M3,
+            // which takes a real iPhone ~9–10 s. A 10 s timeout therefore
+            // aborts a correct pairing attempt at the last moment — the Home
+            // app sits on "connecting…", the server never receives M3, and
+            // nothing is logged (the timeout path writes 408 and closes
+            // silently). Keep this generous: it only bounds a stuck peer.
+            request_timeout: Duration::from_secs(120),
             shutdown_timeout: Duration::from_secs(5),
             write_sink: Some(Arc::new(RegistryWriteSink {
                 entities: entities.clone(),

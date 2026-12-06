@@ -324,6 +324,15 @@ async fn serve_connection(
                         break;
                     }
                     Err(_) => {
+                        // Silent before: a stalled peer looked identical to an
+                        // idle server from the outside, which hid the M3
+                        // timeout entirely.
+                        tracing::warn!(
+                            peer = %_peer,
+                            session_state = ?session.state(),
+                            timeout_secs = config.request_timeout.as_secs(),
+                            "HAP request timed out waiting for the next message; closing connection"
+                        );
                         write_response(
                             &mut stream,
                             record_layer.as_mut(),
