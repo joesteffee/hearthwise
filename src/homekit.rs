@@ -43,7 +43,11 @@ pub const DEFAULT_SETUP_ID: &str = "HOME";
 pub struct HomeKitHandle {
     pub server: HapServerHandle,
     pub setup_code: Option<String>,
+    /// Registration count at startup. Late registrations (entities that arrive
+    /// over MQTT after the server starts) are reflected by `live_count`.
     pub registered: usize,
+    /// Live accessory count, for status reporting that must not go stale.
+    pub live_count: Arc<dyn Fn() -> usize + Send + Sync>,
 }
 
 /// Detect this host's primary outbound IPv4 without sending any packets:
@@ -401,7 +405,16 @@ pub async fn start_homekit(
 
     info!("homekit: accessory server listening on {bind_addr} (registered {registered} accessories)");
 
-    Ok(HomeKitHandle { server, setup_code, registered })
+    let counted_bridge = bridge.clone();
+    let live_count: Arc<dyn Fn() -> usize + Send + Sync> =
+        Arc::new(move || counted_bridge.len());
+
+    Ok(HomeKitHandle {
+        server,
+        setup_code,
+        registered,
+        live_count,
+    })
 }
 
 /// Minimal honest signal for the caller — a placeholder dropped handle.

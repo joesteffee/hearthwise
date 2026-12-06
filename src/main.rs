@@ -132,7 +132,10 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     });
 
     // HomeKit (optional)
-    let homekit_status = Arc::new(std::sync::RwLock::new("disabled".to_string()));
+    // Live status closure: accessories register asynchronously long after
+    // startup, so a snapshot string would claim "registered=0" forever.
+    let mut homekit_status: Arc<dyn Fn() -> String + Send + Sync> =
+        Arc::new(|| "disabled".to_string());
     let mut _homekit_guard = None;
     if config.homekit.enabled {
         match homekit::start_homekit(&config, entities.clone(), entities.state_sender()).await {
@@ -144,13 +147,14 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
                     );
                 }
                 tracing::info!("homekit started: {status}");
-                *homekit_status.write().unwrap() = status;
+                let live = handle.live_count.clone();
+                homekit_status = Arc::new(move || format!("running registered={}", live()));
                 _homekit_guard = Some(handle);
             }
             Err(e) => {
-                let status = format!("error: {e:#}");
                 tracing::warn!("homekit failed to start: {e:#}");
-                *homekit_status.write().unwrap() = status;
+                let status = format!("error: {e:#}");
+                homekit_status = Arc::new(move || status.clone());
             }
         }
     }
@@ -162,7 +166,7 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         db: db.clone(),
         automations: automations.clone(),
         started_at: Instant::now(),
-        homekit_status: homekit_status.clone(),
+        homekit_status,
     });
 
     // MCP (optional): agents-only bearer auth

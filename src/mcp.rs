@@ -39,10 +39,7 @@ impl HearthwiseMcp {
     }
 
     fn homekit_status(&self) -> String {
-        self.state.homekit_status
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "unknown".into())
+        (self.state.homekit_status)()
     }
 }
 

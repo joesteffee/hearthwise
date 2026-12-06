@@ -29,8 +29,9 @@ pub struct AppState {
     pub db: Arc<Mutex<Db>>,
     pub automations: Arc<Automations>,
     pub started_at: Instant,
-    /// Optional homekit status string (or "disabled"/"not-running").
-    pub homekit_status: std::sync::Arc<std::sync::RwLock<String>>,
+    /// Live homekit status provider (or "disabled" when not configured).
+    /// A closure, not a snapshot: accessories register over the first minutes.
+    pub homekit_status: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
 }
 
 impl AppState {
@@ -300,7 +301,7 @@ async fn full_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "entities": state.entities.len(),
         "automations": state.automations.list().len(),
         "mqtt": {"subscribed": "see mqtt log line"},
-        "homekit": state.homekit_status.read().map(|s| s.clone()).unwrap_or_else(|_| "unknown".into()),
+        "homekit": (state.homekit_status)(),
         "db_ok": db_ok,
         "version": env!("CARGO_PKG_VERSION"),
     }))
