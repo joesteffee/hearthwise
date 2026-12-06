@@ -101,9 +101,17 @@ impl SetupCode {
         &self.bytes
     }
 
-    /// The eight setup-code digits, which is what HAP clients feed into SRP
-    /// (the dashes are display formatting only). Pair-Setup M3 verifies against
-    /// this form, so the stored verifier MUST be computed from it.
+    /// The eight setup-code digits with the display dashes removed.
+    ///
+    /// This is a convenience for logging and for QR/payload rendering. It is
+    /// **not** the SRP password: HAP derives the verifier from the full
+    /// 10-byte `XXX-XX-XXX` string (Apple ADK: `HAP_srp_verifier(...,
+    /// &setupCode.stringValue, sizeof setupCode.stringValue - 1)`, and
+    /// `HAPAccessorySetupIsValidSetupCode` requires the dashes), so the iOS
+    /// Home app hashes `735-28-196`, not `73528196`. Using this form for the
+    /// verifier makes every real controller fail M3 with
+    /// TLV_ERROR_AUTHENTICATION — which iOS reports as "the setup code is
+    /// incorrect".
     pub fn digits(&self) -> [u8; 8] {
         let mut out = [0u8; 8];
         let mut i = 0;
@@ -324,6 +332,48 @@ impl PairingStore {
         Ok(!self.read_state()?.controllers.is_empty())
     }
 
+    /// Whether the stored verifier was derived from `setup_code`.
+    ///
+    /// A store written by a build that hashed the bare digits instead of the
+    /// HAP `XXX-XX-XXX` string cannot pair with any real controller. Callers
+    /// use this at startup to detect and repair such a store rather than
+    /// leaving the accessory permanently unpairable.
+    pub fn verifier_matches(&self, setup_code: &str) -> Result<bool, HapError> {
+        let state = self.read_state()?;
+        let expected = ClientG3072::<Sha512>::new().compute_verifier(
+            SRP_USERNAME,
+            setup_code.as_bytes(),
+            &state.setup.salt,
+        );
+        Ok(expected == state.setup.verifier)
+    }
+
+    /// Replace the setup verifier with one derived from `setup_code`.
+    ///
+    /// Rotates the SRP salt (a verifier must never be reused with the salt it
+    /// was derived under) while preserving the accessory device id and Ed25519
+    /// signing seed, so an already-paired home still recognizes the accessory.
+    /// Refuses to run once any controller is paired, because changing the
+    /// setup code would silently invalidate their ability to re-pair.
+    pub fn rekey_setup_code(&self, setup_code: SetupCode) -> Result<(), HapError> {
+        self.update(|state| {
+            if !state.controllers.is_empty() {
+                return Err(HapError::PairingStore(
+                    "store already contains paired controllers; refusing to re-key the setup code"
+                        .into(),
+                ));
+            }
+            let mut salt = [0u8; 16];
+            getrandom::getrandom(&mut salt).map_err(|error| {
+                HapError::PairingStore(format!("generate SRP salt during re-key: {error}"))
+            })?;
+            state.setup.salt = salt;
+            state.setup.verifier = ClientG3072::<Sha512>::new()
+                .compute_verifier(SRP_USERNAME, setup_code.as_bytes(), &salt);
+            Ok(())
+        })
+    }
+
     /// Compute the HAP "sh" setup-hash TXT value.
     ///
     /// HAP spec (mDNS TXT record): `sh = Base64(SHA-256(SetupID || DeviceID))[0..4]`.
@@ -472,7 +522,7 @@ fn new_state(setup_code: &SetupCode, device_id: Option<String>) -> Result<StoreS
         None => generate_device_id()?,
     };
     let verifier =
-        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.digits(), &salt);
+        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.bytes, &salt);
     let state = StoreState {
         accessory: StoredAccessory {
             device_id,
@@ -727,21 +777,26 @@ mod tests {
         );
     }
 
-    /// HAP clients feed the eight setup-code digits into SRP; the dashed
-    /// display form is never the password. If the stored verifier is derived
-    /// from the dashed string, every real controller gets
-    /// TLV_ERROR_AUTHENTICATION on M3 (iOS: "The setup code is incorrect").
+    /// HAP derives the setup verifier from the full 10-byte dashed setup code.
+    ///
+    /// Apple ADK `HAPAccessorySetupInfo.c` calls
+    /// `HAP_srp_verifier(..., (const uint8_t*) &setupCode.stringValue, sizeof
+    /// setupCode.stringValue - 1)` and `HAPAccessorySetupIsValidSetupCode`
+    /// rejects any string without dashes, so the 10-byte form is the only one
+    /// the spec allows. The iOS Home app therefore hashes `735-28-196`; a store
+    /// built from `73528196` rejects every controller at M3 and iOS shows
+    /// "the setup code is incorrect".
     #[test]
-    fn srp_verifier_matches_hap_client_digits_not_dashed_display_form() {
+    fn srp_verifier_uses_the_dashed_setup_code_not_bare_digits() {
         use srp::ClientG3072;
         let code = SetupCode::parse("735-28-196").unwrap();
         assert_eq!(&code.digits(), b"73528196");
         let salt = [7u8; 16];
         let client = ClientG3072::<Sha512>::new();
-        let from_digits = client.compute_verifier(SRP_USERNAME, &code.digits(), &salt);
         let from_dashed = client.compute_verifier(SRP_USERNAME, code.as_bytes(), &salt);
-        assert_ne!(from_digits, from_dashed);
-        // new_state must use the digit form, exactly like a real controller does
+        let from_digits = client.compute_verifier(SRP_USERNAME, &code.digits(), &salt);
+        assert_ne!(from_dashed, from_digits);
+        // new_state must use the dashed form, exactly like a real controller does.
         let directory = tempfile::tempdir().unwrap();
         let store = PairingStore::create(
             directory.path().join("pairings.json"),
@@ -750,8 +805,71 @@ mod tests {
         )
         .unwrap();
         let (stored_salt, stored_verifier) = store.setup_record().unwrap();
-        let expected = client.compute_verifier(SRP_USERNAME, b"73528196", &stored_salt);
+        let expected = client.compute_verifier(SRP_USERNAME, b"735-28-196", &stored_salt);
         assert_eq!(stored_verifier, expected);
+    }
+
+    /// A store written by an older build used the digit form. `verifier_matches`
+    /// must detect that so startup can re-key the store instead of leaving the
+    /// accessory permanently unpairable.
+    #[test]
+    fn verifier_matches_detects_a_stale_digit_based_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pairings.json");
+        let code = SetupCode::parse("735-28-196").unwrap();
+        let digits = code.digits();
+        let store =
+            PairingStore::create(path.clone(), code, Some("AA:BB:CC:DD:EE:FF".into())).unwrap();
+        assert!(store.verifier_matches("735-28-196").unwrap());
+        assert!(!store.verifier_matches("73528196").unwrap());
+        assert!(!store.verifier_matches("111-11-112").unwrap());
+
+        // Simulate the legacy store: verifier derived from the bare digits.
+        let mut state = load_file(&path).unwrap();
+        state.setup.verifier = ClientG3072::<Sha512>::new().compute_verifier(
+            SRP_USERNAME,
+            &digits,
+            &state.setup.salt,
+        );
+        persist_file(&path, &state, true).unwrap();
+        let legacy = PairingStore::open(&path).unwrap();
+        assert!(!legacy.verifier_matches("735-28-196").unwrap());
+        assert!(legacy.verifier_matches("73528196").unwrap());
+    }
+
+    /// Re-keying must preserve the accessory identity (device id and Ed25519
+    /// signing seed) — changing the device id would orphan it in every home —
+    /// while replacing salt+verifier and refusing to run once a controller is
+    /// paired.
+    #[test]
+    fn rekey_setup_code_preserves_identity_and_refuses_when_paired() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pairings.json");
+        let store =
+            PairingStore::create(path.clone(), SetupCode::parse("735-28-196").unwrap(), None).unwrap();
+        let device_id = store.accessory_id().unwrap();
+        let (old_salt, old_verifier) = store.setup_record().unwrap();
+
+        let rekeyed = PairingStore::create(path.clone(), SetupCode::parse("735-28-196").unwrap(), None)
+            .unwrap_err();
+        assert!(rekeyed.to_string().contains("already exists"));
+
+        store
+            .rekey_setup_code(SetupCode::parse("735-28-196").unwrap())
+            .unwrap();
+        let reopened = PairingStore::open(&path).unwrap();
+        assert_eq!(reopened.accessory_id().unwrap(), device_id);
+        let (new_salt, new_verifier) = reopened.setup_record().unwrap();
+        assert_ne!(new_salt, old_salt, "a re-key must rotate the salt");
+        assert_ne!(new_verifier, old_verifier);
+        assert!(reopened.verifier_matches("735-28-196").unwrap());
+
+        // Once a controller is paired, re-keying would silently invalidate it.
+        reopened.add_initial(pairing("controller-1", 7, true)).unwrap();
+        let refused = reopened
+            .rekey_setup_code(SetupCode::parse("735-28-196").unwrap())
+            .unwrap_err();
+        assert!(refused.to_string().contains("already contains"));
     }
 
     /// HAP defines the mDNS `sh` value as Base64(SHA-256(SetupID||DeviceID))[0..4].

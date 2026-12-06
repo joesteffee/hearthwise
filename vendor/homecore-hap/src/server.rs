@@ -1066,41 +1066,6 @@ fn characteristics_write_response(
     Response::json(207, json!({"characteristics": statuses}))
 }
 
-fn characteristic_subscription_response(
-    body: &[u8],
-    subscriptions: &mut HashSet<(u64, u64)>,
-) -> Response {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return Response::plain(400, b"invalid characteristic JSON".to_vec());
-    };
-    let Some(items) = value.get("characteristics").and_then(Value::as_array) else {
-        return Response::plain(400, b"missing characteristics array".to_vec());
-    };
-    if items.len() > 128 {
-        return Response::plain(400, b"too many characteristic writes".to_vec());
-    }
-    for item in items {
-        let (Some(aid), Some(iid), Some(enabled)) = (
-            item.get("aid").and_then(Value::as_u64),
-            item.get("iid").and_then(Value::as_u64),
-            item.get("ev").and_then(Value::as_bool),
-        ) else {
-            // Entity writes are not yet connected to HOMECORE service calls.
-            return Response::json(207, json!({"characteristics": [{"status": -70405}]}));
-        };
-        if enabled {
-            subscriptions.insert((aid, iid));
-        } else {
-            subscriptions.remove(&(aid, iid));
-        }
-    }
-    Response {
-        status: 204,
-        content_type: HAP_JSON,
-        body: Vec::new(),
-    }
-}
-
 fn event_payload(
     bridge: &HapBridge,
     event: &CharacteristicEvent,

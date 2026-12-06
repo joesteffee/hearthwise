@@ -284,3 +284,53 @@ fn old_shape_topic_parses_unchanged() {
     assert_eq!(entity.unit, None);
     assert_eq!(entity.state, EntityState::On);
 }
+
+/// The HAP SRP password is the full 10-byte `XXX-XX-XXX` setup code.
+///
+/// Apple's ADK derives the verifier in `HAPAccessorySetupInfo.c` by passing
+/// `setupCode.stringValue` with `sizeof - 1`, and `HAPAccessorySetupIsValidSetupCode`
+/// rejects any string without dashes — so the 10-byte form is the only one the
+/// spec permits and the only one iOS hashes. A store built from the bare eight
+/// digits is self-consistent (our own probes passed) yet rejects every real
+/// controller at M3, which iOS surfaces as "the setup code is incorrect".
+/// This test pins the wire convention so that regression cannot recur silently.
+#[test]
+fn homekit_setup_verifier_uses_the_dashed_hap_setup_code() {
+    use homecore_hap::{PairingStore, SetupCode};
+    let directory = std::env::temp_dir().join(format!(
+        "hearthwise-hap-test-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("temp dir");
+    let path = directory.join("pairings.json");
+    let code = SetupCode::parse("735-28-196").expect("valid HAP setup code");
+    let store = PairingStore::create(&path, code, Some("AA:BB:CC:DD:EE:FF".into()))
+        .expect("create pairing store");
+
+    assert!(
+        store.verifier_matches("735-28-196").expect("verifier check"),
+        "the stored verifier must be derived from the dashed HAP setup code"
+    );
+    assert!(
+        !store.verifier_matches("73528196").expect("verifier check"),
+        "the bare digits are not the HAP SRP password"
+    );
+
+    // A store written by a pre-0.1.0-alpha.1 build must be detectable and
+    // repairable without changing the accessory identity.
+    let device_id = store.accessory_id().expect("device id");
+    store
+        .rekey_setup_code(SetupCode::parse("735-28-196").expect("code"))
+        .expect("re-key");
+    let reopened = PairingStore::open(&path).expect("reopen");
+    assert_eq!(reopened.accessory_id().expect("device id"), device_id);
+    assert!(reopened
+        .verifier_matches("735-28-196")
+        .expect("verifier check"));
+
+    let _ = std::fs::remove_dir_all(&directory);
+}

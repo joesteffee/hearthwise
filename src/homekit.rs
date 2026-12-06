@@ -229,9 +229,35 @@ pub async fn start_homekit(
             } else {
                 let existing = PairingStore::open(&pairing_path)
                     .with_context(|| format!("opening pairing store at {}", pairing_path.display()))?;
-                info!(
-                    "homekit: pairing store already exists; HEARTHWISE_HOMEKIT_SETUP_CODE ignored"
-                );
+                // Self-heal: builds before 0.1.0-alpha.1 derived the SRP
+                // verifier from the bare 8 digits. HAP hashes the full
+                // `XXX-XX-XXX` string, so such a store rejects every real
+                // controller at M3 (iOS: "the setup code is incorrect").
+                // Re-keying preserves the device id and signing seed, so the
+                // accessory keeps its identity. It refuses once a controller
+                // is paired, which is the right behaviour: those pairings are
+                // already valid.
+                match existing.verifier_matches(code.expose()) {
+                    Ok(true) => info!(
+                        "homekit: pairing store already exists and its verifier matches the configured code; HEARTHWISE_HOMEKIT_SETUP_CODE not re-applied"
+                    ),
+                    Ok(false) => {
+                        existing
+                            .rekey_setup_code(SetupCode::parse(code.expose())?)
+                            .with_context(|| {
+                                format!(
+                                    "re-keying stale pairing store at {} to the dashed HAP setup code",
+                                    pairing_path.display()
+                                )
+                            })?;
+                        warn!(
+                            "homekit: pairing store held a verifier derived from the bare digits (pre-0.1.0-alpha.1); re-keyed to the HAP dashed form so Apple Home can pair. Device id unchanged."
+                        );
+                    }
+                    Err(error) => warn!(
+                        "homekit: could not check the stored verifier ({error}); leaving the pairing store untouched"
+                    ),
+                }
                 PairingStoreProvisioning { store: existing, setup_code: None }
             }
         }
