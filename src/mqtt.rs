@@ -46,27 +46,79 @@ impl MqttCommandPublisher {
 }
 
 impl CommandPublisher for MqttCommandPublisher {
-    fn publish_command(&self, _entity_id: &str, value: &str, topic_path: Option<&str>) {
+    fn publish_command(
+        &self,
+        _entity_id: &str,
+        value: &str,
+        topic_path: Option<&str>,
+        attributes: &serde_json::Value,
+    ) {
+        let lower = value.to_ascii_lowercase();
+        let is_on = matches!(lower.as_str(), "on" | "1" | "true" | "open" | "unlock");
+        let is_off = matches!(lower.as_str(), "off" | "0" | "false" | "closed" | "lock");
+
+        // HA MQTT discovery entity: publish to its announced command_topic,
+        // honouring payload_on/payload_off and the `~` base-topic shorthand.
+        if let Some(cmd) = attributes.get("command_topic").and_then(|v| v.as_str()) {
+            let base = attributes
+                .get("config")
+                .and_then(|c| c.get("~"))
+                .and_then(|v| v.as_str());
+            let topic = match (cmd.strip_prefix('~'), base) {
+                (Some(rest), Some(base)) => format!("{base}{rest}"),
+                _ => cmd.to_string(),
+            };
+            let payload = if is_on || is_off {
+                // Covers announce payload_open/payload_close instead of
+                // payload_on/payload_off (ratgdo: "open"/"close").
+                let (on_key, off_key, on_default, off_default) = if attributes
+                    .get("config")
+                    .and_then(|c| c.get("payload_open"))
+                    .is_some()
+                {
+                    ("payload_open", "payload_close", "OPEN", "CLOSE")
+                } else {
+                    ("payload_on", "payload_off", "ON", "OFF")
+                };
+                let key = if is_on { on_key } else { off_key };
+                let default = if is_on { on_default } else { off_default };
+                attributes
+                    .get("config")
+                    .and_then(|c| c.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| default.to_string())
+            } else {
+                value.to_string()
+            };
+            debug!(topic = %topic, payload = %payload, "publishing discovery command");
+            let _ = self.tx.send(MqttCommand { topic, payload, retain: false });
+            return;
+        }
+
         let Some(path) = topic_path else {
             warn!("command for entity without a topic path; not published");
             return;
         };
-        // Only old-shape paths end with /currentValue and get a sibling
-        // targetValue/set path. Publishing to a new-shape property path would
-        // publish a SET to a value topic — an unknown/unsafe shape, so we
-        // refuse to guess (documented gap).
-        let Some(parent) = path.strip_suffix("/currentValue") else {
-            warn!("entity topic {path} is not a currentValue topic; not published");
-            return;
+        // zwavejs2mqtt shapes. Both end in the observable property, so the
+        // controllable sibling is derived from it:
+        //   .../currentValue        -> .../targetValue/set   (old shape)
+        //   .../<ch>/0/<prop>       -> .../<ch>/0/<prop>/set  (new shape)
+        let target = if let Some(parent) = path.strip_suffix("/currentValue") {
+            format!("{parent}/targetValue/set")
+        } else {
+            format!("{path}/set")
         };
-        let target = format!("{}/targetValue/set", parent);
         // HA expects ON/OFF for switches; everything else (numbers/values) is
         // sent verbatim.
-        let payload = match value.to_ascii_lowercase().as_str() {
-            "on" | "1" | "true" | "open" | "unlock" => "ON".to_string(),
-            "off" | "0" | "false" | "closed" | "lock" => "OFF".to_string(),
-            _ => value.to_string(),
+        let payload = if is_on {
+            "ON".to_string()
+        } else if is_off {
+            "OFF".to_string()
+        } else {
+            value.to_string()
         };
+        debug!(topic = %target, payload = %payload, "publishing zwave command");
         let _ = self.tx.send(MqttCommand { topic: target, payload, retain: false });
     }
 }
@@ -236,6 +288,17 @@ fn classify(parsed: &ParsedTopic) -> (&'static str, Option<&'static str>) {
     )
     .to_ascii_lowercase();
 
+    // zwavejs2mqtt command classes are authoritative — a node named
+    // "front_door" with CC 98 is a lock, not a contact sensor; a node named
+    // "garage_light" with CC 38 is a dimmer, not a generic switch.
+    match parsed.channel_id {
+        98 => return ("lock", Some("lock")),
+        152 => return ("cover", Some("garage")),
+        37 => return ("switch", Some("switch")),
+        38 => return ("light", Some("light")),
+        _ => {}
+    }
+
     // Property-specific first (most specific).
     if !property.is_empty() {
         if property.contains("door") || property.contains("window") || property.contains("contact") {
@@ -377,8 +440,137 @@ fn device_class_for_sensor(unit: Option<&str>, hay: &str) -> Option<&'static str
     None
 }
 
-fn state_from_value(value: &Value) -> EntityState {
-    match value {
+/// A parsed Home Assistant MQTT discovery announcement
+/// (`<prefix>/<domain>/<object_id>/config`).
+#[derive(Debug, Clone)]
+pub struct DiscoveryConfig {
+    pub domain: String,
+    pub object_id: String,
+    pub name: Option<String>,
+    pub unique_id: Option<String>,
+    pub device_class: Option<String>,
+    pub unit: Option<String>,
+    pub state_topic: Option<String>,
+    pub command_topic: Option<String>,
+    pub raw: Value,
+}
+
+/// Parse a discovery `.../config` topic. Returns None when the topic is not a
+/// discovery announcement (fewer than 4 segments, or no `config` suffix).
+pub fn parse_discovery(topic: &str, prefix: &str) -> Option<DiscoveryConfig> {
+    let rest = topic.strip_prefix(prefix)?.trim_start_matches('/');
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() != 3 || *parts.last()? != "config" {
+        return None;
+    }
+    let domain = parts[0].to_string();
+    let object_id = parts[1].to_string();
+    Some(DiscoveryConfig {
+        domain,
+        object_id,
+        name: None,
+        unique_id: None,
+        device_class: None,
+        unit: None,
+        state_topic: None,
+        command_topic: None,
+        raw: Value::Null,
+    })
+}
+
+/// Build an entity from an HA discovery announcement + its payload.
+/// Discovery is authoritative: the announced domain decides the entity kind, so
+/// garage covers / lights / sensors appear without guessing at topic tokens.
+pub fn entity_from_discovery(
+    discovery: &DiscoveryConfig,
+    payload_text: &str,
+    topic_full: &str,
+) -> Option<Entity> {
+    let raw: Value = serde_json::from_str(payload_text).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    let domain = discovery.domain.as_str();
+    const SUPPORTED: [&str; 7] = [
+        "switch", "light", "cover", "lock", "binary_sensor", "sensor", "fan",
+    ];
+    if !SUPPORTED.contains(&domain) {
+        return None;
+    }
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&discovery.object_id)
+        .to_string();
+    let device_name = raw
+        .get("device")
+        .and_then(|d| d.get("name"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let device_id = raw
+        .get("device")
+        .and_then(|d| d.get("identifiers"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Array(items) => items.first().and_then(|i| i.as_str()).map(String::from),
+            _ => None,
+        });
+    let device_class = raw.get("device_class").and_then(|v| v.as_str()).map(String::from);
+    // HA allows `unit_of_measurement` / `unit`.
+    let unit = raw
+        .get("unit_of_measurement")
+        .or_else(|| raw.get("unit"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let slug = slugify(&discovery.object_id);
+    let id = format!("{domain}.{slug}");
+    let display_name = match (&device_name, name.as_str()) {
+        (Some(dev), n) if !n.is_empty() => format!("{dev} {n}"),
+        (_, n) => n.to_string(),
+    };
+
+    let mut attributes = serde_json::json!({
+        "discovery": true,
+        "raw": payload_text,
+        "config": raw,
+        "topic_path": topic_full,
+    });
+    if let Some(dc) = device_class.as_deref() {
+        attributes["device_class"] = Value::String(dc.to_string());
+    }
+    if let Some(u) = unit.as_deref() {
+        attributes["unit"] = Value::String(u.to_string());
+        attributes["unit_of_measurement"] = Value::String(u.to_string());
+    }
+    if let Some(st) = raw.get("state_topic").and_then(|v| v.as_str()) {
+        attributes["state_topic"] = Value::String(st.to_string());
+    }
+    if let Some(ct) = raw.get("command_topic").and_then(|v| v.as_str()) {
+        attributes["command_topic"] = Value::String(ct.to_string());
+    }
+
+    // Cover/lock/switch/light start Unknown until their state topic reports.
+    let state = match domain {
+        "cover" => EntityState::Unknown,
+        _ => EntityState::Unknown,
+    };
+
+    Some(Entity {
+        id,
+        display_name,
+        platform: EntityPlatform::Mqtt,
+        state,
+        attributes,
+        device_id: device_id.or(device_name),
+        room: None,
+        unit,
+        updated_at: String::new(),
+        topic_path: Some(topic_full.to_string()),
+    })
+}
+
+fn state_from_value(value: &Value) -> EntityState {    match value {
         Value::Bool(true) => EntityState::On,
         Value::Bool(false) => EntityState::Off,
         Value::Number(n) => match n.as_f64() {
@@ -409,7 +601,21 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
     // Domain: property/channel-driven for new-shape topics; payload-driven
     // (old behavior) for old-shape and for anything the hints miss.
     let (domain, mut device_class) = if parsed.is_old {
-        (classify_fallback(&payload.value), None)
+        // Old-shape topics still carry the command class, so apply it before
+        // falling back to the payload heuristic (a dimmer's currentValue is a
+        // number, which the heuristic would call a "sensor").
+        match parsed.channel_id {
+            98 => ("lock", Some("lock")),
+            152 => ("cover", Some("garage")),
+            37 | 38 => {
+                if parsed.channel_id == 38 {
+                    ("light", Some("light"))
+                } else {
+                    ("switch", Some("switch"))
+                }
+            }
+            _ => (classify_fallback(&payload.value), None),
+        }
     } else {
         let (d, dc) = classify(parsed);
         if d == "sensor" && dc.is_none() {
@@ -543,6 +749,11 @@ pub async fn run(
 
     let mut last_resubscribe = std::time::Instant::now();
     let mut relay_rx: Option<broadcast::Receiver<StateChange>> = Some(entities.subscribe());
+    // Discovery `state_topic` -> entity id. These topics usually live OUTSIDE
+    // the `homeassistant/` prefix (e.g. `LeftGarage/status/door`), so they are
+    // matched before the prefix filter.
+    let mut state_topics: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     loop {
         tokio::select! {
@@ -552,11 +763,78 @@ pub async fn run(
                         let topic = p.topic.clone();
                         let payload = String::from_utf8_lossy(&p.payload).trim().to_string();
                         debug!(topic, payload, "mqtt publish received");
+                        // 1. A state topic announced by an earlier discovery
+                        //    message — update that entity in place.
+                        if let Some(entity_id) = state_topics.get(&topic).cloned() {
+                            if let Some(mut entity) = entities.get(&entity_id) {
+                                let parsed = parse_payload(&payload);
+                                entity.state = state_from_value(&parsed.value);
+                                entity.attributes["raw"] = Value::String(payload.clone());
+                                entity.attributes["value"] = parsed.value.clone();
+                                let change = entities.upsert(entity);
+                                debug!(
+                                    entity_id = %change.entity_id,
+                                    state = %change.new,
+                                    "entity state from discovery state_topic"
+                                );
+                            }
+                            continue;
+                        }
                         if !topic.starts_with(&config.prefix) {
                             continue;
                         }
-                        if let Some(parsed) = parse_topic(&topic, &config.prefix) {
-                            let entity = entity_from_topic(&parsed, &payload, &topic);
+                        if let Some(discovery) = parse_discovery(&topic, &config.prefix) {
+                            // HA MQTT discovery announcement: the payload carries
+                            // the domain/topics, so build the entity from it.
+                            match entity_from_discovery(&discovery, &payload, &topic) {
+                                Some(entity) => {
+                                    // Remember the state topic (with `~`
+                                    // expanded against the config's base topic)
+                                    // so later state messages reach this entity.
+                                    let base = entity
+                                        .attributes
+                                        .get("config")
+                                        .and_then(|c| c.get("~"))
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    if let Some(st) =
+                                        entity.attributes.get("state_topic").and_then(|v| v.as_str())
+                                    {
+                                        let full = match (st.strip_prefix('~'), base) {
+                                            (Some(rest), Some(base)) => format!("{base}{rest}"),
+                                            _ => st.to_string(),
+                                        };
+                                        state_topics.insert(full.clone(), entity.id.clone());
+                                        let _ = client
+                                            .subscribe(full.clone(), QoS::AtLeastOnce)
+                                            .await;
+                                    }
+                                    let change = entities.upsert(entity);
+                                    info!(
+                                        entity_id = %change.entity_id,
+                                        domain = %discovery.domain,
+                                        "upserted entity from mqtt discovery"
+                                    );
+                                }
+                                None => debug!(topic, "discovery config ignored (unsupported domain or empty payload)"),
+                            }
+                        } else if let Some(parsed) = parse_topic(&topic, &config.prefix) {
+                            let mut entity = entity_from_topic(&parsed, &payload, &topic);
+                            // A zwavejs2mqtt `targetValue` is a pending set,
+                            // not the observed state: keep `currentValue` as
+                            // the source of truth so the UI does not flap.
+                            if parsed
+                                .property
+                                .as_deref()
+                                .map(|p| p.eq_ignore_ascii_case("targetValue"))
+                                .unwrap_or(false)
+                            {
+                                if let Some(prev) = entities.get(&entity.id) {
+                                    if prev.state != EntityState::Unknown {
+                                        entity.state = prev.state;
+                                    }
+                                }
+                            }
                             let change = entities.upsert(entity);
                             info!(
                                 entity_id = %change.entity_id,
@@ -589,6 +867,16 @@ pub async fn run(
                             continue;
                         }
                         if let Some(entity) = entities.get(&change.entity_id) {
+                            // Never echo back onto a discovery config topic: that
+                            // would overwrite the announcement with a state value.
+                            let is_discovery = entity
+                                .attributes
+                                .get("discovery")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if is_discovery {
+                                continue;
+                            }
                             if let Some(path) = entity.topic_path.as_deref() {
                                 // Echo the current state back to the broker so
                                 // HA and other subscribers see a fresh mirror.
@@ -712,6 +1000,72 @@ mod tests {
         assert_eq!(e.unit, None);
         assert_eq!(e.attributes["device_class"].as_str(), Some("door"));
         assert!(matches!(e.state, EntityState::On));
+    }
+
+    #[test]
+    fn zwave_command_class_37_is_a_switch() {
+        let p = parse_topic("homeassistant/garage/garage_light/37/0/targetValue", "homeassistant")
+            .unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1718000000000,"value":true,"nodeName":"garage_light","nodeLocation":"garage"}"#,
+            "homeassistant/garage/garage_light/37/0/targetValue",
+        );
+        assert_eq!(e.id, "switch.garage_garage_light_37_targetvalue");
+        assert!(matches!(e.state, EntityState::On));
+    }
+
+    #[test]
+    fn zwave_command_class_38_is_a_dimmable_light() {
+        let p = parse_topic("homeassistant/man_cave/man_cave/38/0/targetValue", "homeassistant")
+            .unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1718000000000,"value":10,"nodeName":"man cave"}"#,
+            "homeassistant/man_cave/man_cave/38/0/targetValue",
+        );
+        assert_eq!(e.id, "light.man_cave_man_cave_38_targetvalue");
+        assert_eq!(e.attributes["brightness"].as_u64(), Some(10));
+    }
+
+    #[test]
+    fn zwave_command_class_98_is_a_lock() {
+        let p = parse_topic("homeassistant/front_door/front_door/98/0/targetValue", "homeassistant")
+            .unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":"locked","nodeName":"front_door"}"#,
+            "homeassistant/front_door/front_door/98/0/targetValue",
+        );
+        assert_eq!(e.id, "lock.front_door_front_door_98_targetvalue");
+    }
+
+    #[test]
+    fn parses_ha_discovery_config_topic() {
+        let d = parse_discovery("homeassistant/cover/LeftGarage/config", "homeassistant").unwrap();
+        assert_eq!(d.domain, "cover");
+        assert_eq!(d.object_id, "LeftGarage");
+        assert!(parse_discovery("homeassistant/cover/LeftGarage/state", "homeassistant").is_none());
+        assert!(parse_discovery("homeassistant/LeftGarage/status/door", "homeassistant").is_none());
+    }
+
+    #[test]
+    fn discovery_config_yields_a_cover_entity() {
+        let d = parse_discovery("homeassistant/cover/LeftGarage/config", "homeassistant").unwrap();
+        let payload = r#"{"~":"LeftGarage","name":"Door","unique_id":"LeftGarage_BC:FF","device_class":"garage","command_topic":"~/command/door","state_topic":"~/status/door","device":{"name":"LeftGarage","identifiers":"LeftGarage_BC:FF"}}"#;
+        let e = entity_from_discovery(&d, payload, "homeassistant/cover/LeftGarage/config").unwrap();
+        assert_eq!(e.id, "cover.leftgarage");
+        assert_eq!(e.display_name, "LeftGarage Door");
+        assert_eq!(e.attributes["device_class"].as_str(), Some("garage"));
+        assert_eq!(e.attributes["state_topic"].as_str(), Some("~/status/door"));
+        assert!(e.attributes["discovery"].as_bool().unwrap());
+        assert_eq!(e.device_id.as_deref(), Some("LeftGarage_BC:FF"));
+    }
+
+    #[test]
+    fn discovery_config_rejects_unsupported_domain() {
+        let d = parse_discovery("homeassistant/update/foo/config", "homeassistant").unwrap();
+        assert!(entity_from_discovery(&d, r#"{"name":"x"}"#, "homeassistant/update/foo/config").is_none());
     }
 
     #[test]

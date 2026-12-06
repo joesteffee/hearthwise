@@ -97,7 +97,13 @@ struct RecordingPublisher {
 }
 
 impl CommandPublisher for RecordingPublisher {
-    fn publish_command(&self, entity_id: &str, value: &str, topic_path: Option<&str>) {
+    fn publish_command(
+        &self,
+        entity_id: &str,
+        value: &str,
+        topic_path: Option<&str>,
+        _attributes: &serde_json::Value,
+    ) {
         self.calls.lock().unwrap().push((
             entity_id.to_string(),
             value.to_string(),
@@ -272,7 +278,9 @@ fn old_shape_topic_parses_unchanged() {
     assert_eq!(parsed.value_id, Some(0));
     assert_eq!(parsed.channel_id, 38);
     let entity = entity_from_topic(&parsed, "1", topic);
-    assert_eq!(entity.id, "switch.man_cave");
+    // CC 38 is a multilevel switch, so the old shape now lands in the light
+    // lane (a dimmer is controllable brightness, not a plain switch).
+    assert_eq!(entity.id, "light.man_cave");
     assert_eq!(entity.unit, None);
     assert_eq!(entity.state, EntityState::On);
 }

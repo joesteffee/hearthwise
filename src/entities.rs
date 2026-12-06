@@ -117,7 +117,16 @@ pub struct StateChange {
 /// Helper to a publisher: when `Entities::set` fires, this is called with the
 /// target entity and value so the MQTT publisher can re-publish targetValue/set.
 pub trait CommandPublisher: Send + Sync + 'static {
-    fn publish_command(&self, entity_id: &str, value: &str, topic_path: Option<&str>);
+    /// Called by `Entities::set` with the entity's topic path plus its
+    /// attributes so implementations can route to a discovery `command_topic`
+    /// or a zwavejs2mqtt `targetValue/set` sibling.
+    fn publish_command(
+        &self,
+        entity_id: &str,
+        value: &str,
+        topic_path: Option<&str>,
+        attributes: &serde_json::Value,
+    );
 }
 
 /// The registry. Cheap to wrap in `Arc`; interior mutability via Mutex.
@@ -224,10 +233,12 @@ impl Entities {
             "value": numeric.unwrap_or_else(|| value.trim().parse().unwrap_or(0.0)),
             "raw": value,
         });
-        // Publish through the installed publisher (if any) — targetValue/set.
+        // Publish through the installed publisher (if any) — targetValue/set or
+        // a discovery command_topic.
         if let Some(publisher) = self.publisher.lock().unwrap().clone() {
             let topic = entity.topic_path.clone();
-            publisher.publish_command(&entity.id, value, topic.as_deref());
+            let attributes = entity.attributes.clone();
+            publisher.publish_command(&entity.id, value, topic.as_deref(), &attributes);
         }
         let mut map = self.inner.lock().unwrap();
         map.insert(entity.id.clone(), entity.clone());
@@ -296,7 +307,14 @@ mod tests {
     fn set_on_light_publishes() {
         struct StdoutPub;
         impl CommandPublisher for StdoutPub {
-            fn publish_command(&self, _entity_id: &str, _value: &str, _topic: Option<&str>) {}
+            fn publish_command(
+                &self,
+                _entity_id: &str,
+                _value: &str,
+                _topic: Option<&str>,
+                _attributes: &serde_json::Value,
+            ) {
+            }
         }
         let e = Entities::new();
         e.set_publisher(Arc::new(StdoutPub));
