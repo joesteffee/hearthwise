@@ -55,9 +55,13 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    // Quiet default that still yields to an explicit RUST_LOG. `mdns_sd` logs
+    // one ERROR per unsolicited neighbour DNS packet ("Invalid name
+    // compression: pointer N must be less than the start offset M") — purely
+    // cosmetic, dozens per minute on this LAN.
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,mdns_sd=off"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     let cli = Cli::parse();
     match cli.command {

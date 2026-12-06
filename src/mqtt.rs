@@ -171,6 +171,49 @@ pub struct ParsedTopic {
     pub rest: String,
 }
 
+/// True when `topic` lies inside our own ingest subscription (`<prefix>/#`).
+///
+/// Relaying state back onto such a topic would be read by our own worker as a
+/// fresh state message, re-triggering the relay — an endless echo. The prefix
+/// must match on a topic boundary: prefix `homeassistant` must not match
+/// `homeassistantx/foo`.
+pub fn is_own_ingest_topic(prefix: &str, topic: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    match topic.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    }
+}
+
+/// The topic a state change should be echoed to, or `None` when it must not be
+/// relayed at all.
+///
+/// Two topics are never echoed: a discovery `.../config` topic (that would
+/// overwrite the announcement with a state value) and any topic inside our own
+/// ingest subscription `<prefix>/#` (that message is read back as a fresh state
+/// change and re-relayed forever).
+pub fn relay_target<'a>(entity: &'a Entity, config: &MqttConfig) -> Option<&'a str> {
+    if !config.relay_to_broker {
+        return None;
+    }
+    let is_discovery = entity
+        .attributes
+        .get("discovery")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_discovery {
+        return None;
+    }
+    let path = entity.topic_path.as_deref()?;
+    if is_own_ingest_topic(&config.prefix, path) {
+        return None;
+    }
+    Some(path)
+}
+
 /// Split a topic path `<prefix>/...` into its meaningful parts.
 pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
     let rest = topic.strip_prefix(prefix)?.trim_start_matches('/').to_string();
@@ -953,11 +996,13 @@ pub async fn run(
                                 debug!(topic = %topic, "skipping non-device zwave topic");
                                 continue;
                             }
-                            let mut entity = entity_from_topic(&parsed, &payload, &topic);
-                            let change = entities.upsert(entity);
+                            let entity = entity_from_topic(&parsed, &payload, &topic);
                             // Meters publish several times a second; only a
-                            // real transition is worth an info line.
-                            if change.old != change.new {
+                            // real transition of a non-numeric entity is worth
+                            // an info line (numeric chatter stays at debug).
+                            let is_numeric = entity.numeric_value().is_some();
+                            let change = entities.upsert(entity);
+                            if change.old != change.new && !is_numeric {
                                 info!(
                                     entity_id = %change.entity_id,
                                     from = %change.old,
@@ -993,23 +1038,21 @@ pub async fn run(
                             continue;
                         }
                         if let Some(entity) = entities.get(&change.entity_id) {
-                            // Never echo back onto a discovery config topic: that
-                            // would overwrite the announcement with a state value.
-                            let is_discovery = entity
-                                .attributes
-                                .get("discovery")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if is_discovery {
-                                continue;
-                            }
-                            if let Some(path) = entity.topic_path.as_deref() {
+                            match relay_target(&entity, &config) {
                                 // Echo the current state back to the broker so
                                 // HA and other subscribers see a fresh mirror.
-                                // The echo's own incoming message finds no state
-                                // change and does not re-echo.
-                                let echo_payload = entity.value_display();
-                                let _ = do_publish(&client, path, &echo_payload, true).await;
+                                Some(path) => {
+                                    let echo_payload = entity.value_display();
+                                    let _ = do_publish(&client, path, &echo_payload, true).await;
+                                }
+                                // Discovery config topic, or a topic inside our
+                                // own ingest prefix (the garage power-meter
+                                // `off`/`unknown` storm) — never echo those.
+                                None => debug!(
+                                    entity_id = %change.entity_id,
+                                    topic = entity.topic_path.as_deref().unwrap_or(""),
+                                    "relay skipped"
+                                ),
                             }
                         }
                     }
@@ -1237,6 +1280,76 @@ mod tests {
     fn discovery_config_rejects_unsupported_domain() {
         let d = parse_discovery("homeassistant/update/foo/config", "homeassistant").unwrap();
         assert!(entity_from_discovery(&d, r#"{"name":"x"}"#, "homeassistant/update/foo/config").is_none());
+    }
+
+    fn test_mqtt_config(prefix: &str, relay_to_broker: bool) -> MqttConfig {
+        MqttConfig {
+            broker: "127.0.0.1:1883".to_string(),
+            username: None,
+            password: None,
+            prefix: prefix.to_string(),
+            relay_to_broker,
+        }
+    }
+
+    #[test]
+    fn own_ingest_topic_detection() {
+        // Inside our `homeassistant/#` subscription: must be treated as ours.
+        assert!(is_own_ingest_topic(
+            "homeassistant",
+            "homeassistant/Garage/Power_Meter/50/0/value/66049"
+        ));
+        // A discovery state topic outside the prefix is legitimately relayable.
+        assert!(!is_own_ingest_topic("homeassistant", "LeftGarage/status/door"));
+        // Prefix must match on a topic boundary, not as a raw string prefix.
+        assert!(!is_own_ingest_topic("homeassistant", "homeassistantx/foo"));
+        assert!(is_own_ingest_topic("homeassistant", "homeassistant/"));
+        assert!(is_own_ingest_topic("homeassistant/", "homeassistant/foo/bar"));
+        assert!(!is_own_ingest_topic("homeassistant", "other/homeassistant/foo"));
+        assert!(!is_own_ingest_topic("", "homeassistant/foo"));
+    }
+
+    /// Regression: a zwave value topic (inside our own ingest prefix) must never
+    /// be relayed back. Relaying it re-triggers ingest and oscillates forever
+    /// (`sensor.garage_power_meter_50_value_66818` from=unknown to=off / back).
+    #[test]
+    fn no_relay_onto_own_ingest_topic_after_state_change() {
+        let config = test_mqtt_config("homeassistant", true);
+        let topic = "homeassistant/Garage/Power_Meter/50/0/value/66049";
+        let parsed = parse_topic(topic, "homeassistant").unwrap();
+        let entity = entity_from_topic(
+            &parsed,
+            r#"{"time":1718000000000,"value":2493.416,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            topic,
+        );
+        assert_eq!(entity.id, "sensor.garage_power_meter_50_value_66049");
+        assert_eq!(entity.topic_path.as_deref(), Some(topic));
+        assert_eq!(
+            relay_target(&entity, &config),
+            None,
+            "must not publish state onto the topic it was ingested from"
+        );
+
+        // The same entity flipped to an unknown/off state still refuses to relay.
+        let mut oscillated = entity.clone();
+        oscillated.state = EntityState::Off;
+        oscillated.attributes["raw"] = Value::String("off".to_string());
+        assert_eq!(relay_target(&oscillated, &config), None);
+    }
+
+    #[test]
+    fn relay_target_allows_outside_topics_and_respects_switches() {
+        let config = test_mqtt_config("homeassistant", true);
+        let mut entity = Entity::new("cover.leftgarage", "LeftGarage Door", EntityPlatform::Mqtt);
+        entity.topic_path = Some("LeftGarage/status/door".to_string());
+        assert_eq!(relay_target(&entity, &config), Some("LeftGarage/status/door"));
+
+        let off = test_mqtt_config("homeassistant", false);
+        assert_eq!(relay_target(&entity, &off), None);
+
+        // Discovery config topics stay un-relayed regardless of topic shape.
+        entity.attributes["discovery"] = Value::Bool(true);
+        assert_eq!(relay_target(&entity, &config), None);
     }
 
     #[test]
