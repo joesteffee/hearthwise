@@ -20,6 +20,22 @@ pub struct ExposedAccessory {
     pub entity_id: EntityId,
     pub accessory_type: HapAccessoryType,
     pub mapping: AccessoryMapping,
+    /// Friendly name carried by the entity's state attributes (`display_name`),
+    /// used for the AccessoryInformation Name characteristic. `None` falls
+    /// back to the entity id string.
+    pub display_name: Option<String>,
+}
+
+/// Extract a friendly display name from an entity state's attributes.
+/// Returns `None` when the attribute is absent, not a string, or blank.
+pub fn display_name_from_state(state: &homecore::entity::State) -> Option<String> {
+    state
+        .attributes
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 /// A characteristic snapshot emitted after a registered entity changes.
@@ -87,6 +103,7 @@ impl HapBridge {
             entity_id: entity_id.clone(),
             accessory_type,
             mapping,
+            display_name: display_name_from_state(state),
         };
         let mut inner = self.inner.write().unwrap();
         if inner.accessories.contains_key(entity_id) {
@@ -125,6 +142,9 @@ impl HapBridge {
                 .ok_or_else(|| HapError::EntityNotFound(entity_id.as_str().to_owned()))?;
             accessory.accessory_type = accessory_type;
             accessory.mapping = mapping.clone();
+            if let Some(name) = display_name_from_state(state) {
+                accessory.display_name = Some(name);
+            }
         }
         let _ = self.events.send(CharacteristicEvent {
             entity_id: entity_id.clone(),

@@ -23,7 +23,10 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::config::MqttConfig;
-use crate::entities::{CommandPublisher, Entity, EntityPlatform, EntityState, Entities, StateChange};
+use crate::entities::{
+    apply_entity_overrides, resolve_display_name, resolve_room, CommandPublisher, Entity,
+    EntityPlatform, EntityState, Entities, StateChange,
+};
 
 /// A single command to publish to the broker (set or relay).
 #[derive(Debug, Clone)]
@@ -188,6 +191,31 @@ pub fn is_own_ingest_topic(prefix: &str, topic: &str) -> bool {
     }
 }
 
+/// The subscribe filter for one discovery prefix (`<prefix>/#`).
+pub fn subscribe_filter(prefix: &str) -> String {
+    format!("{}/#", prefix.trim_matches('/'))
+}
+
+/// All subscribe filters, one per configured discovery prefix.
+pub fn subscribe_topics(prefixes: &[String]) -> Vec<String> {
+    prefixes.iter().map(|p| subscribe_filter(p)).collect()
+}
+
+/// The configured prefix a topic lives under (topic-boundary semantics via
+/// [`is_own_ingest_topic`]), or `None` for topics outside every prefix.
+pub fn matched_prefix<'a>(prefixes: &'a [String], topic: &str) -> Option<&'a str> {
+    prefixes
+        .iter()
+        .map(|p| p.as_str())
+        .find(|p| is_own_ingest_topic(p, topic))
+}
+
+/// True when the topic is inside ANY configured discovery prefix — the echo
+/// guard for multi-prefix setups.
+pub fn is_own_ingest_topics(prefixes: &[String], topic: &str) -> bool {
+    prefixes.iter().any(|p| is_own_ingest_topic(p, topic))
+}
+
 /// The topic a state change should be echoed to, or `None` when it must not be
 /// relayed at all.
 ///
@@ -208,7 +236,9 @@ pub fn relay_target<'a>(entity: &'a Entity, config: &MqttConfig) -> Option<&'a s
         return None;
     }
     let path = entity.topic_path.as_deref()?;
-    if is_own_ingest_topic(&config.prefix, path) {
+    // Check EVERY configured prefix: a topic under any ingest prefix would be
+    // read back by our own subscription and re-relayed (the echo storm).
+    if is_own_ingest_topics(&config.prefixes, path) {
         return None;
     }
     Some(path)
@@ -581,10 +611,14 @@ pub fn entity_from_discovery(
 
     let slug = slugify(&discovery.object_id);
     let id = format!("{domain}.{slug}");
-    let display_name = match (&device_name, name.as_str()) {
+    // Discovery carries `name` (+ optional `device.name`); normalize it via the
+    // layered resolver (falls back to id derivation when the payload has no
+    // usable name).
+    let discovered_name = match (&device_name, name.as_str()) {
         (Some(dev), n) if !n.is_empty() => format!("{dev} {n}"),
         (_, n) => n.to_string(),
     };
+    let display_name = resolve_display_name(&id, None, Some(&discovered_name));
 
     let mut attributes = serde_json::json!({
         "discovery": true,
@@ -838,7 +872,10 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
         format!("{domain}.{}", parts.join("_"))
     };
 
-    let display_name = attr_node_name.replace('_', " ");
+    // Layer 2: the zwave payload's `nodeName` is the friendly name; normalize
+    // it (`_` -> space, title-case). Layer 3 (id derivation) applies when the
+    // payload carries no name.
+    let display_name = resolve_display_name(&id_slug, None, Some(&attr_node_name));
 
     let mut attributes = serde_json::json!({
         "raw": payload.text.clone(),
@@ -868,7 +905,10 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
         state,
         attributes,
         device_id: Some(node_name.clone()),
-        room: None,
+        // Layer 2 room: the zwave payload's `nodeLocation` (e.g. "master
+        // bedroom"). The yaml `entities:` override (layer 1) is applied on top
+        // of this by the run() loop.
+        room: resolve_room(None, attr_location.as_deref()),
         unit: unit_str,
         updated_at: String::new(), // filled in by upsert
         topic_path: Some(topic_full.to_string()),
@@ -897,14 +937,17 @@ pub async fn run(
     let opts = build_options(&config);
     // A larger in-flight window keeps a retained-topic burst from backing up.
     let (client, mut eventloop) = AsyncClient::new(opts, 100);
-    let sub_topic = format!("{}/#", config.prefix);
+    // One `<prefix>/#` filter per configured discovery prefix (zwavjs2mqtt
+    // publishes `homeassistant/...`; other devices may use a second prefix).
+    let sub_topics = subscribe_topics(&config.prefixes);
     // QoS 0 on purpose: a QoS 1 subscription makes mosquitto queue the whole
     // retained backlog (13k topics here) and silently drop it when the
     // client's in-flight window (10) fills. State is re-published on every
     // zwave value change, so at-most-once is the right trade.
-    let sub_result = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await;
-    if let Err(e) = sub_result {
-        warn!("initial subscribe to {} failed: {e}", sub_topic);
+    for sub_topic in &sub_topics {
+        if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await {
+            warn!("initial subscribe to {sub_topic} failed: {e}");
+        }
     }
 
     let mut last_resubscribe = std::time::Instant::now();
@@ -948,14 +991,16 @@ pub async fn run(
                             }
                             continue;
                         }
-                        if !topic.starts_with(&config.prefix) {
+                        let Some(prefix) = matched_prefix(&config.prefixes, &topic) else {
                             continue;
-                        }
-                        if let Some(discovery) = parse_discovery(&topic, &config.prefix) {
+                        };
+                        if let Some(discovery) = parse_discovery(&topic, prefix) {
                             // HA MQTT discovery announcement: the payload carries
                             // the domain/topics, so build the entity from it.
                             match entity_from_discovery(&discovery, &payload, &topic) {
-                                Some(entity) => {
+                                Some(mut entity) => {
+                                    // Layer 1: explicit yaml overrides win.
+                                    apply_entity_overrides(&mut entity, &config.entity_overrides);
                                     // Remember the state topic (with `~`
                                     // expanded against the config's base topic)
                                     // so later state messages reach this entity.
@@ -996,7 +1041,9 @@ pub async fn run(
                                 debug!(topic = %topic, "skipping non-device zwave topic");
                                 continue;
                             }
-                            let entity = entity_from_topic(&parsed, &payload, &topic);
+                            let mut entity = entity_from_topic(&parsed, &payload, &topic);
+                            // Layer 1: explicit yaml overrides win.
+                            apply_entity_overrides(&mut entity, &config.entity_overrides);
                             // Meters publish several times a second; only a
                             // real transition of a non-numeric entity is worth
                             // an info line (numeric chatter stays at debug).
@@ -1067,8 +1114,10 @@ pub async fn run(
         }
 
         if last_resubscribe.elapsed() >= Duration::from_secs(30) {
-            if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await {
-                debug!("re-subscribe failed: {e}");
+            for sub_topic in &sub_topics {
+                if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await {
+                    debug!("re-subscribe to {sub_topic} failed: {e}");
+                }
             }
             last_resubscribe = std::time::Instant::now();
         }
@@ -1288,6 +1337,8 @@ mod tests {
             username: None,
             password: None,
             prefix: prefix.to_string(),
+            prefixes: vec![prefix.to_string()],
+            entity_overrides: std::collections::HashMap::new(),
             relay_to_broker,
         }
     }
@@ -1350,6 +1401,74 @@ mod tests {
         // Discovery config topics stay un-relayed regardless of topic shape.
         entity.attributes["discovery"] = Value::Bool(true);
         assert_eq!(relay_target(&entity, &config), None);
+    }
+
+    #[test]
+    fn multi_prefix_subscribe_list_and_echo_guard() {
+        let prefixes = vec!["hearthwise".to_string(), "homeassistant".to_string()];
+        // One `<prefix>/#` filter per configured prefix.
+        assert_eq!(
+            subscribe_topics(&prefixes),
+            vec!["hearthwise/#".to_string(), "homeassistant/#".to_string()]
+        );
+        // The guard matches topics under ANY prefix ...
+        assert!(is_own_ingest_topics(&prefixes, "hearthwise/node_a/37/0/value"));
+        assert!(is_own_ingest_topics(&prefixes, "homeassistant/node_a/37/0/value"));
+        // ... and matched_prefix reports which one a topic lives under.
+        assert_eq!(matched_prefix(&prefixes, "hearthwise/foo/bar"), Some("hearthwise"));
+        assert_eq!(matched_prefix(&prefixes, "homeassistant/foo/bar"), Some("homeassistant"));
+        assert_eq!(matched_prefix(&prefixes, "other/foo/bar"), None);
+        // Near-miss prefixes must NOT match (topic-boundary semantics).
+        assert!(!is_own_ingest_topics(&prefixes, "hearthwisefoo/bar"));
+        assert!(!is_own_ingest_topics(&prefixes, "homeassistantx/foo"));
+        assert!(!is_own_ingest_topics(&prefixes, "hearthwisex/node_a/37"));
+        assert_eq!(matched_prefix(&prefixes, "hearthwisefoo/bar"), None);
+        // The relay guard refuses topics under any configured prefix.
+        let config = MqttConfig {
+            broker: "127.0.0.1:1883".to_string(),
+            username: None,
+            password: None,
+            prefix: "hearthwise".to_string(),
+            prefixes: prefixes.clone(),
+            entity_overrides: std::collections::HashMap::new(),
+            relay_to_broker: true,
+        };
+        let mut entity = Entity::new("switch.x_37", "X", EntityPlatform::Mqtt);
+        entity.topic_path = Some("hearthwise/node_a/37/0/value".to_string());
+        assert_eq!(relay_target(&entity, &config), None);
+        entity.topic_path = Some("homeassistant/node_a/37/0/value".to_string());
+        assert_eq!(relay_target(&entity, &config), None);
+        // A discovery state topic outside every prefix stays relayable.
+        entity.topic_path = Some("LeftGarage/status/door".to_string());
+        assert_eq!(relay_target(&entity, &config), Some("LeftGarage/status/door"));
+    }
+
+    #[test]
+    fn topic_entities_get_normalized_names_and_room_from_payload() {
+        // Layer 2: `nodeName` -> title-cased display name, `nodeLocation` -> room.
+        let p = parse_topic(
+            "homeassistant/master_bedroom/joe_nightstand/38/0/targetValue",
+            "homeassistant",
+        ).unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":true,"nodeName":"joe nightstand","nodeLocation":"master bedroom"}"#,
+            "homeassistant/master_bedroom/joe_nightstand/38/0/targetValue",
+        );
+        assert_eq!(e.display_name, "Joe Nightstand");
+        assert_eq!(e.room.as_deref(), Some("Master Bedroom"));
+    }
+
+    #[test]
+    fn discovery_entity_with_empty_name_falls_back_to_id_derivation() {
+        // A discovery payload whose `name` is empty must not yield an empty
+        // display name: layer 3 derives one from the entity id.
+        let topic = "homeassistant/cover/left_garage/config";
+        let payload = r#"{"name":"","~":"leftgarage","state_topic":"leftgarage/status/door"}"#;
+        let discovery = parse_discovery(topic, "homeassistant").unwrap();
+        let e = entity_from_discovery(&discovery, payload, topic).unwrap();
+        assert_eq!(e.id, "cover.left_garage");
+        assert_eq!(e.display_name, "Left Garage");
     }
 
     #[test]

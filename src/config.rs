@@ -8,6 +8,7 @@
 //! Any vault failure logs a warning and leaves the value `None` (fail-closed);
 //! resolved secrets are never logged.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -29,8 +30,30 @@ pub struct MqttConfig {
     pub broker: String,
     pub username: Option<String>,
     pub password: Option<SecretString>,
+    /// Deprecated single discovery prefix (fallback when `prefixes` is unset).
+    /// Kept so old configs keep working; prefer `prefixes`.
     pub prefix: String,
+    /// Every discovery prefix to ingest from, e.g. ["hearthwise",
+    /// "homeassistant"]. zwavejs2mqtt publishes under `homeassistant/...`
+    /// while some devices (ratgdo) may publish under another prefix; the
+    /// echo guard checks all of them. Never empty after `Config::from_raw`.
+    pub prefixes: Vec<String>,
+    /// Per-entity name/room overrides from the yaml `entities:` section.
+    /// Copied here (from `Config::entities`) so the MQTT worker can apply
+    /// them without `main.rs` changes.
+    pub entity_overrides: HashMap<String, EntityOverride>,
     pub relay_to_broker: bool,
+}
+
+/// Per-entity override from the yaml `entities:` section:
+/// `entity_id: {name: "Garage Laundry", room: "Laundry"}`. Both keys are
+/// optional; an existing config without the section keeps working.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EntityOverride {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub room: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +106,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub api_tokens: ApiTokens,
     pub mqtt: MqttConfig,
+    /// Per-entity name/room overrides keyed by entity_id (yaml `entities:`).
+    pub entities: HashMap<String, EntityOverride>,
     pub public_url: Option<String>,
     pub homekit: HomekitConfig,
     pub alexa: AlexaConfig,
@@ -99,6 +124,7 @@ struct RawConfig {
     data_dir: Option<String>,
     api_tokens: Option<RawApiTokens>,
     mqtt: Option<RawMqtt>,
+    entities: Option<HashMap<String, EntityOverride>>,
     public_url: Option<String>,
     homekit: Option<RawHomekit>,
     alexa: Option<RawAlexa>,
@@ -119,7 +145,10 @@ struct RawMqtt {
     broker: Option<String>,
     username: Option<String>,
     password: Option<String>,
+    /// Deprecated: single discovery prefix. Use `prefixes` instead.
     prefix: Option<String>,
+    /// Multiple discovery prefixes, e.g. ["hearthwise", "homeassistant"].
+    prefixes: Option<Vec<String>>,
     relay_to_broker: Option<bool>,
 }
 
@@ -335,6 +364,7 @@ impl Config {
             .or(agents);
 
         let mqtt_password = resolve_optional_secret(raw_mqtt.password).await;
+        let (prefix, prefixes) = resolve_mqtt_prefixes(raw_mqtt.prefix.as_deref(), raw_mqtt.prefixes.as_deref());
 
         let homekit = raw.homekit.unwrap_or_default();
         let homekit_expose = homekit.expose.unwrap_or_else(|| {
@@ -368,9 +398,12 @@ impl Config {
                 broker,
                 username: raw_mqtt.username.filter(|s| !s.trim().is_empty()),
                 password: mqtt_password,
-                prefix: raw_mqtt.prefix.unwrap_or_else(|| "homeassistant".to_string()),
+                prefix: prefix.clone(),
+                prefixes,
+                entity_overrides: raw.entities.clone().unwrap_or_default(),
                 relay_to_broker: raw_mqtt.relay_to_broker.unwrap_or(true),
             },
+            entities: raw.entities.unwrap_or_default(),
             public_url: raw.public_url.filter(|s| !s.trim().is_empty()),
             homekit: HomekitConfig {
                 enabled: homekit.enabled.unwrap_or(false),
@@ -427,6 +460,37 @@ impl Config {
     }
 }
 
+/// Resolve the effective discovery prefix list.
+///
+/// `mqtt.prefixes` (list) wins when it holds at least one non-empty entry;
+/// otherwise the deprecated single `mqtt.prefix` is used, defaulting to
+/// "homeassistant". Entries are trimmed of whitespace/slashes and
+/// de-duplicated, preserving order. The returned single `prefix` is the
+/// deprecated-value fallback (first of the list) kept for old code paths.
+pub fn resolve_mqtt_prefixes(raw_prefix: Option<&str>, raw_prefixes: Option<&[String]>) -> (String, Vec<String>) {
+    let mut prefixes: Vec<String> = Vec::new();
+    if let Some(list) = raw_prefixes {
+        for p in list {
+            let p = p.trim().trim_matches('/').trim();
+            if !p.is_empty() && !prefixes.iter().any(|e| e == p) {
+                prefixes.push(p.to_string());
+            }
+        }
+    }
+    let single = raw_prefix.map(str::trim).filter(|s| !s.is_empty());
+    if prefixes.is_empty() {
+        prefixes.push(single.unwrap_or("homeassistant").to_string());
+    }
+    if let Some(sp) = single {
+        if prefixes.iter().any(|p| p == sp) && prefixes.len() > 1 {
+            tracing::warn!("mqtt.prefix is set alongside mqtt.prefixes and ignored; mqtt.prefix is deprecated, use mqtt.prefixes");
+        } else if prefixes.len() == 1 {
+            tracing::warn!("mqtt.prefix is deprecated; use mqtt.prefixes (a list) instead");
+        }
+    }
+    (prefixes[0].clone(), prefixes)
+}
+
 /// Minimal glob matcher: "all"/"*" matches everything; "x.*" matches any
 /// "x.<rest>"; otherwise exact match. The prefix may contain '.' segments.
 pub fn glob_match(pattern: &str, entity_id: &str) -> bool {
@@ -460,7 +524,8 @@ mod tests {
             listen_addr: "0.0.0.0:3000".to_string(),
             data_dir: PathBuf::from("/tmp"),
             api_tokens: ApiTokens::default(),
-            mqtt: MqttConfig { broker: "b".to_string(), username: None, password: None, prefix: "homeassistant".to_string(), relay_to_broker: true },
+            mqtt: MqttConfig { broker: "b".to_string(), username: None, password: None, prefix: "homeassistant".to_string(), prefixes: vec!["homeassistant".to_string()], entity_overrides: HashMap::new(), relay_to_broker: true },
+            entities: HashMap::new(),
             public_url: None,
             homekit: HomekitConfig { enabled: false, service_name: "t".to_string(), host: "0.0.0.0".to_string(), port: 51826, expose: vec!["switch.*".to_string()] },
             alexa: AlexaConfig { enabled: false, host: "0.0.0.0".to_string(), port: 3001 },
@@ -471,6 +536,46 @@ mod tests {
         };
         assert!(cfg.homekit_exposes("switch.stairs"));
         assert!(!cfg.homekit_exposes("sensor.garage"));
+    }
+
+    #[test]
+    fn mqtt_prefix_resolution() {
+        // Old config: single deprecated key.
+        let (prefix, prefixes) = resolve_mqtt_prefixes(Some("hearthwise"), None);
+        assert_eq!(prefix, "hearthwise");
+        assert_eq!(prefixes, vec!["hearthwise".to_string()]);
+        // No keys at all: default.
+        let (prefix, prefixes) = resolve_mqtt_prefixes(None, None);
+        assert_eq!(prefix, "homeassistant");
+        assert_eq!(prefixes, vec!["homeassistant".to_string()]);
+        // Multi-prefix list wins over the single key.
+        let list = vec!["hearthwise".to_string(), "homeassistant".to_string()];
+        let (prefix, prefixes) = resolve_mqtt_prefixes(Some("homeassistant"), Some(&list));
+        assert_eq!(prefixes, list);
+        assert_eq!(prefix, "hearthwise");
+        // Empty/blank entries dropped, slashes trimmed, duplicates removed.
+        let messy = vec![" hearthwise/ ".to_string(), "".to_string(), "homeassistant".to_string(), "hearthwise".to_string()];
+        let (_, prefixes) = resolve_mqtt_prefixes(None, Some(&messy));
+        assert_eq!(prefixes, vec!["hearthwise".to_string(), "homeassistant".to_string()]);
+        // Blank list falls back to the single key.
+        let (_, prefixes) = resolve_mqtt_prefixes(Some("homeassistant"), Some(&[]));
+        assert_eq!(prefixes, vec!["homeassistant".to_string()]);
+    }
+
+    #[test]
+    fn entities_override_section_parses_with_defaults() {
+        // Old config without an `entities:` section still parses.
+        let raw: RawConfig = serde_yml::from_str("listen_addr: x:1\ndata_dir: /tmp\n").unwrap();
+        assert!(raw.entities.is_none());
+        // New section: both keys optional.
+        let raw: RawConfig = serde_yml::from_str(
+            "entities:\n  switch.garage_laundry_37:\n    name: Garage Laundry\n    room: Laundry\n  light.kitchen:\n    name: Kitchen Light\n",
+        ).unwrap();
+        let entities = raw.entities.unwrap();
+        assert_eq!(entities["switch.garage_laundry_37"].name.as_deref(), Some("Garage Laundry"));
+        assert_eq!(entities["switch.garage_laundry_37"].room.as_deref(), Some("Laundry"));
+        assert_eq!(entities["light.kitchen"].name.as_deref(), Some("Kitchen Light"));
+        assert_eq!(entities["light.kitchen"].room, None);
     }
 
     #[test]

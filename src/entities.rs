@@ -47,6 +47,102 @@ impl std::fmt::Display for EntityPlatform {
     }
 }
 
+/// Capitalize the first character of each whitespace-separated word, leaving
+/// the rest of each word untouched so camelCase names ("LeftGarage") survive.
+pub fn title_case_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut capitalize = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            capitalize = true;
+            out.push(ch);
+        } else if capitalize {
+            out.extend(ch.to_uppercase());
+            capitalize = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Trailing tokens that are channel/instance ids or measurement noise, not
+/// part of a friendly name (e.g. the "37" in `switch.garage_laundry_37`,
+/// the "50_value_66818" in `sensor.garage_power_meter_50_value_66818`).
+fn strip_trailing_noise_words(words: &mut Vec<&str>) {
+    const NOISE: &[&str] = &["value", "level", "currentvalue", "target"];
+    while let Some(last) = words.last() {
+        let w = last.to_ascii_lowercase();
+        let noise = last.chars().all(|c| c.is_ascii_digit()) && !w.is_empty()
+            || NOISE.contains(&w.as_str());
+        if noise {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Layer 3 of the naming resolver: derive a friendly name from an entity id
+/// by stripping the domain prefix, dropping trailing `_<nodeid>`/`_<number>`
+/// and measurement-noise tokens, replacing `_` with spaces and title-casing.
+/// `switch.garage_laundry_37` -> "Garage Laundry".
+pub fn derive_name_from_id(entity_id: &str) -> String {
+    let local = entity_id.split_once('.').map(|(_, rest)| rest).unwrap_or(entity_id);
+    let mut words: Vec<&str> = local.split('_').filter(|w| !w.is_empty()).collect();
+    strip_trailing_noise_words(&mut words);
+    title_case_words(&words.join(" "))
+}
+
+/// The layered name resolver:
+/// 1. an explicit per-entity override (yaml `entities:` section) wins;
+/// 2. otherwise the name discovered from MQTT (discovery config `name` /
+///    zwave payload `nodeName`), normalized (`_` -> space, title-cased);
+/// 3. otherwise derived from the entity id.
+/// Blank override/discovered values fall through to the next layer.
+pub fn resolve_display_name(
+    entity_id: &str,
+    override_name: Option<&str>,
+    discovered_name: Option<&str>,
+) -> String {
+    if let Some(name) = override_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    if let Some(name) = discovered_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return title_case_words(&name.replace('_', " "));
+    }
+    derive_name_from_id(entity_id)
+}
+
+/// Room/location resolution: explicit override wins over the location
+/// discovered from MQTT (zwave `nodeLocation`); `None` when neither exists.
+pub fn resolve_room(override_room: Option<&str>, discovered_room: Option<&str>) -> Option<String> {
+    if let Some(room) = override_room.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(room.to_string());
+    }
+    discovered_room
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|room| title_case_words(&room.replace('_', " ")))
+}
+
+/// Apply a yaml `entities:` override (name and/or room) to an entity in
+/// place. Overrides win over everything; blank override values are ignored.
+pub fn apply_entity_overrides(
+    entity: &mut Entity,
+    overrides: &HashMap<String, crate::config::EntityOverride>,
+) {
+    let Some(o) = overrides.get(&entity.id) else {
+        return;
+    };
+    if let Some(name) = o.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        entity.display_name = name.to_string();
+    }
+    if let Some(room) = o.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        entity.room = Some(room.to_string());
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: String,
@@ -323,5 +419,86 @@ mod tests {
         e.upsert(entity);
         let got = e.set("light.stairs", "on").unwrap();
         assert_eq!(got.state, EntityState::On);
+    }
+
+    #[test]
+    fn derive_name_from_id_strips_domain_suffix_and_title_cases() {
+        // The motivating case: zwave node switch shown as its raw entity id.
+        assert_eq!(derive_name_from_id("switch.garage_laundry_37"), "Garage Laundry");
+        assert_eq!(derive_name_from_id("light.man_cave_38"), "Man Cave");
+        // Noise stripping is trailing-only by design (spec: strip a trailing
+        // `_<nodeid>`/`_<number>` suffix): a channel number mid-id stays,
+        // which is safer than eating meaningful words.
+        assert_eq!(derive_name_from_id("cover.left_garage_39_door"), "Left Garage 39 Door");
+        assert_eq!(derive_name_from_id("binary_sensor.garage_garage_inside_door_48_door_window"), "Garage Garage Inside Door 48 Door Window");
+        // Multiple trailing noise tokens are stripped.
+        assert_eq!(
+            derive_name_from_id("sensor.garage_power_meter_50_value_66818"),
+            "Garage Power Meter"
+        );
+        // Ids without a domain or with no numeric suffix still work.
+        assert_eq!(derive_name_from_id("garage_laundry_37"), "Garage Laundry");
+        assert_eq!(derive_name_from_id("sensor.outside_temperature"), "Outside Temperature");
+    }
+
+    #[test]
+    fn resolve_display_name_layering() {
+        // Layer 1: explicit override wins over a discovered name.
+        assert_eq!(
+            resolve_display_name("switch.garage_laundry_37", Some("Garage Laundry"), Some("garage laundry")),
+            "Garage Laundry"
+        );
+        // Blank override falls through to layer 2.
+        assert_eq!(
+            resolve_display_name("switch.garage_laundry_37", Some("  "), Some("garage_laundry")),
+            "Garage Laundry"
+        );
+        // Layer 2: discovered zwave node name, underscores -> spaces, title-cased.
+        assert_eq!(resolve_display_name("switch.x_37", None, Some("joe nightstand")), "Joe Nightstand");
+        // Layer 2 discovery names keep intentional casing.
+        assert_eq!(resolve_display_name("cover.left_garage_39", None, Some("LeftGarage Door")), "LeftGarage Door");
+        // Layer 3: no override, no discovered name -> derived from the id.
+        assert_eq!(resolve_display_name("switch.garage_laundry_37", None, None), "Garage Laundry");
+        // Blank discovered name falls through to derivation.
+        assert_eq!(resolve_display_name("switch.garage_laundry_37", None, Some("")), "Garage Laundry");
+    }
+
+    #[test]
+    fn resolve_room_prefers_override_then_discovered() {
+        assert_eq!(resolve_room(Some("Laundry"), Some("master bedroom")).as_deref(), Some("Laundry"));
+        assert_eq!(resolve_room(None, Some("master bedroom")).as_deref(), Some("Master Bedroom"));
+        assert_eq!(resolve_room(None, Some("master_bedroom")).as_deref(), Some("Master Bedroom"));
+        assert_eq!(resolve_room(Some(""), Some("master bedroom")).as_deref(), Some("Master Bedroom"));
+        assert_eq!(resolve_room(None, None), None);
+        assert_eq!(resolve_room(None, Some("  ")), None);
+    }
+
+    #[test]
+    fn apply_entity_overrides_sets_name_and_room() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "switch.garage_laundry_37".to_string(),
+            crate::config::EntityOverride {
+                name: Some("Garage Laundry".to_string()),
+                room: Some("Laundry".to_string()),
+            },
+        );
+        let mut entity = Entity::new("switch.garage_laundry_37", "garage laundry", EntityPlatform::Mqtt);
+        apply_entity_overrides(&mut entity, &overrides);
+        assert_eq!(entity.display_name, "Garage Laundry");
+        assert_eq!(entity.room.as_deref(), Some("Laundry"));
+        // Entities without an override are untouched.
+        let mut other = Entity::new("sensor.other_1", "Other", EntityPlatform::Mqtt);
+        apply_entity_overrides(&mut other, &overrides);
+        assert_eq!(other.display_name, "Other");
+        assert_eq!(other.room, None);
+    }
+
+    #[test]
+    fn title_case_words_keeps_camel_case() {
+        assert_eq!(title_case_words("garage laundry"), "Garage Laundry");
+        assert_eq!(title_case_words("LeftGarage Door"), "LeftGarage Door");
+        assert_eq!(title_case_words("master bedroom"), "Master Bedroom");
+        assert_eq!(title_case_words(""), "");
     }
 }

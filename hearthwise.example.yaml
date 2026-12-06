@@ -24,6 +24,27 @@ mqtt:
   password: ""
   # Optional: relay published state back to the broker for HA compatibility.
   relay_to_broker: true
+  # Discovery prefixes to ingest. HEARTHWISE/# is subscribed alongside
+  # homeassistant/# when both are listed (e.g. zwavejs2mqtt publishes
+  # "homeassistant/..." discovery while ratgdo-style devices may announce
+  # under a second prefix). The state-relay echo guard checks every prefix,
+  # so nothing we relay can be re-ingested (no self-echo loop).
+  # prefixes:
+  #   - "hearthwise"
+  #   - "homeassistant"
+  # `prefix` (singular) is the deprecated single-value fallback, used only
+  # when `prefixes` is absent. Defaults to "homeassistant".
+  # prefix: "homeassistant"
+
+# Per-entity overrides — win over any name/location derived from MQTT
+# discovery or zwave payload names. `name` is what Apple Home / the API /
+# the web UI show; `room` is exposed via the API and stored as a HomeKit
+# diagnostic attribute (the Home app groups rooms itself and cannot be
+# driven by a third-party bridge).
+# entities:
+#   switch.garage_laundry_37:
+#     name: "Garage Laundry"
+#     room: "Laundry"
 
 # Traefik / HTTPS
 public_url: https://hearthwise.int.somewhat.me
@@ -35,6 +56,9 @@ homekit:
   host: 0.0.0.0
   port: 51826
   # Which hearthwise entities are exposed to HomeKit. Prefix "all" or explicit list.
+  # Names come from the layered resolver: entities: override > MQTT
+  # discovery `name`/`device.name` or zwave payload `nodeName` > derived
+  # from the entity id ("switch.garage_laundry_37" -> "Garage Laundry").
   expose:
     - "switch.*"
     - "light.*"

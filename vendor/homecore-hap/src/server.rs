@@ -911,7 +911,13 @@ fn accessories_json(bridge: &HapBridge) -> Value {
         output.push(json!({
             "aid": aid,
             "services": [
-                accessory_information(1, accessory.entity_id.as_str()),
+                accessory_information(
+                    1,
+                    accessory
+                        .display_name
+                        .as_deref()
+                        .unwrap_or(accessory.entity_id.as_str()),
+                ),
                 {
                     "iid": 7,
                     "type": service_type(accessory.accessory_type),
@@ -1681,6 +1687,87 @@ mod tests {
         assert!(!read_only.is_empty());
         assert!(!writable.contains(&"E".to_string()), "current door state must stay read-only");
         assert!(!writable.contains(&"22".to_string()), "motion detected must stay read-only");
+    }
+
+    #[test]
+    fn accessory_name_prefers_display_name_attribute_then_entity_id() {
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        // Entity whose state carries a friendly `display_name` attribute: the
+        // AccessoryInformation Name (type 23) must be that name, not the id.
+        let named_id = EntityId::parse("switch.garage_laundry_37").unwrap();
+        bridge
+            .add_accessory(
+                &named_id,
+                &State::new(
+                    named_id.clone(),
+                    "on",
+                    json!({"display_name": "Garage Laundry"}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+        // Entity without the attribute keeps the entity-id fallback.
+        let plain_id = EntityId::parse("switch.plain").unwrap();
+        bridge
+            .add_accessory(
+                &plain_id,
+                &State::new(plain_id.clone(), "off", json!({}), Context::default()),
+            )
+            .unwrap();
+
+        let body = accessories_json(&bridge);
+        let mut names: Vec<(String, String)> = Vec::new();
+        for accessory in body["accessories"].as_array().unwrap() {
+            for service in accessory["services"].as_array().unwrap() {
+                for characteristic in service["characteristics"].as_array().unwrap() {
+                    if characteristic["type"].as_str() == Some("23") {
+                        names.push((
+                            service["type"].as_str().unwrap_or("").to_owned(),
+                            characteristic["value"].as_str().unwrap_or("").to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            names.contains(&("3E".to_string(), "Garage Laundry".to_string())),
+            "Name characteristic must use the display_name attribute: {names:?}"
+        );
+        assert!(
+            names.contains(&("3E".to_string(), "switch.plain".to_string())),
+            "missing display_name must fall back to the entity id: {names:?}"
+        );
+
+        // update_accessory refreshes the stored display name too.
+        bridge
+            .update_accessory(
+                &named_id,
+                &State::new(
+                    named_id.clone(),
+                    "off",
+                    json!({"display_name": "Garage Laundry 2"}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+        let body = accessories_json(&bridge);
+        let mut found = false;
+        for accessory in body["accessories"].as_array().unwrap() {
+            for service in accessory["services"].as_array().unwrap() {
+                for characteristic in service["characteristics"].as_array().unwrap() {
+                    if characteristic["type"].as_str() == Some("23")
+                        && characteristic["value"].as_str() == Some("Garage Laundry 2")
+                    {
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found, "update_accessory must refresh the display name");
     }
 
     #[tokio::test]

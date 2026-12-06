@@ -92,8 +92,46 @@ fn hostname_for(service_name: &str) -> String {
     if s.is_empty() { "hearthwise".to_string() } else { s }
 }
 
-fn state_for_entity(e: &Entity) -> State {
-    let mut attrs = e.attributes.clone();
+fn state_for_entity(
+    e: &Entity,
+    overrides: &std::collections::HashMap<String, crate::config::EntityOverride>,
+) -> State {
+    let mut attrs = if e.attributes.is_object() {
+        e.attributes.clone()
+    } else {
+        serde_json::json!({})
+    };
+    // Layered name for the HAP AccessoryInformation Name characteristic
+    // (homecore-hap picks it up from the `display_name` attribute): explicit
+    // yaml override > registry display name (resolved from MQTT discovery
+    // config / zwave nodeName at ingest) > derived from the entity id.
+    let name = overrides
+        .get(&e.id)
+        .and_then(|o| o.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if e.display_name.trim().is_empty() {
+                crate::entities::derive_name_from_id(&e.id)
+            } else {
+                e.display_name.clone()
+            }
+        });
+    attrs["display_name"] = serde_json::Value::String(name);
+    // Room/location: HAP has NO standard accessory-level room characteristic
+    // (rooms are a Home-app grouping concept the controller assigns), so the
+    // resolved room is exposed as a plain attribute for the API/web UI and
+    // diagnostics only — the Home app will not display it. Deliberately not
+    // hacked in via a private characteristic: that risks breaking pairing or
+    // accessory validation on a live, already-paired controller.
+    let room = crate::entities::resolve_room(
+        overrides.get(&e.id).and_then(|o| o.room.as_deref()),
+        e.room.as_deref(),
+    );
+    if let Some(room) = room {
+        attrs["room"] = serde_json::Value::String(room);
+    }
     // homecore-hap's mapper reads `unit_of_measurement` (not `unit`).
     let has_uom = attrs
         .get("unit_of_measurement")
@@ -348,7 +386,7 @@ pub async fn start_homekit(
             skipped += 1;
             continue;
         };
-        let state = state_for_entity(&e);
+        let state = state_for_entity(&e, &config.entities);
         match bridge.add_accessory(&homecore_id, &state) {
             Ok(()) => {
                 registered += 1;
@@ -406,7 +444,7 @@ pub async fn start_homekit(
                     let Some(entity) = task_entities.get(&change.entity_id) else { continue; };
                     if !task_config.homekit_exposes(&entity.id) { continue; }
                     let Some(homecore_id) = EntityId::new(entity.id.as_str()).ok() else { continue; };
-                    let state = state_for_entity(&entity);
+                    let state = state_for_entity(&entity, &task_config.entities);
                     if registered_ids.contains(&entity.id) {
                         // Already registered at startup or earlier — mirror.
                         if task_bridge.update_accessory(&homecore_id, &state).is_err() {
