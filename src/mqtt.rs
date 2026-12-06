@@ -301,6 +301,14 @@ fn classify(parsed: &ParsedTopic) -> (&'static str, Option<&'static str>) {
         152 => return ("cover", Some("garage")),
         37 => return ("switch", Some("switch")),
         38 => return ("light", Some("light")),
+        // 128 is Battery: its `level` is a charge percentage, so a door
+        // sensor's battery must not be read as a contact sensor.
+        128 => return ("sensor", Some("battery")),
+        // 49 Multilevel Sensor / 50 Meter / 113 Notification are readings;
+        // anchoring them keeps the name heuristics from re-labelling e.g. a
+        // "door" notification as a contact sensor. (48 Binary Sensor is left
+        // to the property heuristics: "Door-Window" carries the device class.)
+        49 | 50 | 113 => return ("sensor", None),
         _ => {}
     }
 
@@ -734,7 +742,11 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
     let unit_str = unit.map(|u| u.to_string());
 
     if domain == "sensor" {
-        device_class = device_class_for_sensor(unit, &hay);
+        // An explicit command-class classification (e.g. 128 -> battery)
+        // outranks the unit/name heuristic.
+        if device_class.is_none() {
+            device_class = device_class_for_sensor(unit, &hay);
+        }
     }
 
     // Old shape keeps its exact classification semantics (payload-driven).
@@ -1114,6 +1126,20 @@ mod tests {
         assert_eq!(e.unit, None);
         assert_eq!(e.attributes["device_class"].as_str(), Some("door"));
         assert!(matches!(e.state, EntityState::On));
+    }
+
+    #[test]
+    fn battery_level_is_a_sensor_even_on_a_door_node() {
+        // CC 128 is Battery; "closet door" is the node name, not a contact.
+        let p = parse_topic("homeassistant/hall/closet_door/128/0/level", "homeassistant")
+            .unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":100,"nodeName":"closet door","nodeLocation":"hall"}"#,
+            "homeassistant/hall/closet_door/128/0/level",
+        );
+        assert_eq!(e.id, "sensor.hall_closet_door_128_level");
+        assert_eq!(e.attributes["device_class"].as_str(), Some("battery"));
     }
 
     #[test]
