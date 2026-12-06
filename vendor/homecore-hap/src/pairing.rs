@@ -101,6 +101,21 @@ impl SetupCode {
         &self.bytes
     }
 
+    /// The eight setup-code digits, which is what HAP clients feed into SRP
+    /// (the dashes are display formatting only). Pair-Setup M3 verifies against
+    /// this form, so the stored verifier MUST be computed from it.
+    pub fn digits(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        let mut i = 0;
+        for byte in self.bytes.iter().copied() {
+            if byte != b'-' {
+                out[i] = byte;
+                i += 1;
+            }
+        }
+        out
+    }
+
     fn generate() -> Result<Self, HapError> {
         const RANGE: u32 = 100_000_000;
         const ACCEPT_BELOW: u32 = (u32::MAX / RANGE) * RANGE;
@@ -456,7 +471,7 @@ fn new_state(setup_code: &SetupCode, device_id: Option<String>) -> Result<StoreS
         None => generate_device_id()?,
     };
     let verifier =
-        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, setup_code.as_bytes(), &salt);
+        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.digits(), &salt);
     let state = StoreState {
         accessory: StoredAccessory {
             device_id,

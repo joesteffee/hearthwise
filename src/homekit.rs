@@ -27,7 +27,7 @@ use homecore::entity::{EntityId, State};
 use homecore::event::Context as HomeCoreContext;
 use homecore_hap::{
     start_server, HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsSdAdvertiser,
-    MdnsAdvertiser, NullAdvertiser, PairingStore,
+    MdnsAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning, SetupCode,
 };
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -153,8 +153,37 @@ pub async fn start_homekit(
             .with_context(|| format!("creating homekit pairing dir {}", parent.display()))?;
     }
 
-    let provisioning = PairingStore::load_or_create(&pairing_path)
-        .with_context(|| format!("loading/creating pairing store at {}", pairing_path.display()))?;
+    // Deterministic provisioning: an operator-supplied code from the
+    // environment (HEARTHWISE_HOMEKIT_SETUP_CODE) is what makes pairing
+    // reproducible. The store holds only the SRP verifier, so a lost code
+    // cannot be recovered from disk.
+    let provisioning = match std::env::var("HEARTHWISE_HOMEKIT_SETUP_CODE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => {
+            let code = SetupCode::parse(raw.trim())
+                .with_context(|| format!("invalid HEARTHWISE_HOMEKIT_SETUP_CODE {raw:?}"))?;
+            if !pairing_path.exists() {
+                info!(
+                    "homekit: provisioning from HEARTHWISE_HOMEKIT_SETUP_CODE (code {} not logged again)",
+                    code.expose()
+                );
+                let store = PairingStore::create(&pairing_path, code, None)
+                    .with_context(|| format!("creating pairing store at {}", pairing_path.display()))?;
+                PairingStoreProvisioning { store, setup_code: None }
+            } else {
+                let existing = PairingStore::open(&pairing_path)
+                    .with_context(|| format!("opening pairing store at {}", pairing_path.display()))?;
+                info!(
+                    "homekit: pairing store already exists; HEARTHWISE_HOMEKIT_SETUP_CODE ignored"
+                );
+                PairingStoreProvisioning { store: existing, setup_code: None }
+            }
+        }
+        None => PairingStore::load_or_create(&pairing_path)
+            .with_context(|| format!("loading/creating pairing store at {}", pairing_path.display()))?,
+    };
 
     // First-run provisioning: the setup code is printed ONCE and never
     // persisted in the store.
@@ -164,7 +193,12 @@ pub async fn start_homekit(
             "homekit: first-time provisioning. Setup code (printed ONCE; never stored): {}",
             code
         );
-        info!("homekit: device id {}", provisioning.store.accessory_id().unwrap_or_default());
+        if let Ok(id) = provisioning.store.accessory_id() {
+            info!("homekit: device id {id}");
+        }
+        warn!(
+            "homekit: the setup code above cannot be recovered from the pairing store; set HEARTHWISE_HOMEKIT_SETUP_CODE to make provisioning reproducible"
+        );
     }
 
     let accessory_id = provisioning

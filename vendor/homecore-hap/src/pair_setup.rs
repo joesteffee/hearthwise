@@ -391,7 +391,7 @@ mod tests {
             .process_reply(
                 &client_secret,
                 SRP_USERNAME,
-                b"518-26-003",
+                b"51826003",
                 salt,
                 server_public,
             )
