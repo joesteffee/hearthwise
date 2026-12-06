@@ -115,6 +115,10 @@ struct EntitySummary {
     /// web UI needs it to render sensor cards and total power.
     value: Option<f64>,
     unit: Option<String>,
+    /// Resolved room, layered: yaml `entities:` override > zwave payload
+    /// `nodeLocation` > None. Only z-wave entities carry one today — the
+    /// ratgdo HA-discovery configs publish no `suggested_area`.
+    room: Option<String>,
     updated_at: String,
 }
 
@@ -127,6 +131,7 @@ async fn list_entities(State(state): State<Arc<AppState>>) -> Json<Value> {
             state: e.state.to_string(),
             value: e.numeric_value(),
             unit: e.unit.clone(),
+            room: e.room.clone(),
             updated_at: e.updated_at.clone(),
         }
     }).collect();
