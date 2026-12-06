@@ -316,9 +316,16 @@ async fn serve_connection(
             ) => {
                 let request = match request {
                     Ok(Ok(Some(request))) => request,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(RequestReadError::Authentication)) => break,
+                    Ok(Ok(None)) => {
+                        tracing::debug!(peer = %_peer, session_state = ?session.state(), "HAP peer closed the connection");
+                        break;
+                    }
+                    Ok(Err(RequestReadError::Authentication)) => {
+                        tracing::warn!(peer = %_peer, "HAP encrypted record rejected; closing");
+                        break;
+                    }
                     Ok(Err(error)) => {
+                        tracing::warn!(peer = %_peer, %error, "HAP request unreadable; closing");
                         let response = error_response(&error);
                         write_response(&mut stream, record_layer.as_mut(), response).await?;
                         break;
@@ -342,6 +349,7 @@ async fn serve_connection(
                     }
                 };
                 let close = request.connection_close;
+                let request_target = request.target.clone();
                 let dispatched = dispatch_request(
                     request,
                     &mut session,
@@ -352,6 +360,20 @@ async fn serve_connection(
                     &mut subscriptions,
                     write_sink.as_ref(),
                 ).await;
+                if request_target.starts_with("/pair") {
+                    let tlv = crate::protocol::Tlv8::parse(&dispatched.response.body).ok();
+                    tracing::debug!(
+                        target = %request_target,
+                        status = dispatched.response.status,
+                        response_state = ?tlv.as_ref().and_then(|t| t.byte(0x06)),
+                        response_error = ?tlv.as_ref().and_then(|t| t.byte(0x07)),
+                        close_after = dispatched.close_after_response,
+                        "HAP pairing response"
+                    );
+                    if tlv.as_ref().and_then(|t| t.byte(0x06)) == Some(6) {
+                        tracing::info!(target = %request_target, "HAP pairing completed: controller added");
+                    }
+                }
                 write_response(
                     &mut stream,
                     record_layer.as_mut(),
