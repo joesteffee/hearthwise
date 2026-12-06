@@ -6,11 +6,10 @@
 //! start a setup code is generated and logged once so you can pair with the
 //! Home app.
 //!
+//! Home-app writes are routed back into the registry via [`RegistryWriteSink`],
+//! which the MQTT publisher turns into a device command.
+//!
 //! Honest limitations:
-//! - The bridge publishes state; HAP read/write is delegated to
-//!   homecore-hap's server. Write-through (Home app → entity) is NOT wired
-//!   by this module — state in the bridge mirrors the registry, and
-//!   registry updates drive characteristic re-emissions.
 //! - mDNS advertising requires a LAN IP. If homekit.host is not an explicit
 //!   LAN address (e.g. the default 0.0.0.0), mDNS is skipped with a warning
 //!   and the service is only reachable at the bind address.
@@ -26,9 +25,11 @@ use anyhow::{Context, Result};
 use homecore::entity::{EntityId, State};
 use homecore::event::Context as HomeCoreContext;
 use homecore_hap::{
-    start_server, HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsSdAdvertiser,
+    start_server, CharacteristicWrite, CharacteristicWriteSink, HapAccessoryType, HapBridge,
+    HapCharacteristic, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsSdAdvertiser,
     MdnsAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning, SetupCode,
 };
+use homecore_hap::HapError;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -140,6 +141,51 @@ fn state_for_entity(e: &Entity) -> State {
 /// Build and start the HomeKit accessory server.
 ///
 /// Returns a handle owning the server task. Dropping the handle aborts it.
+/// Translates Home-app writes into registry updates (and therefore MQTT
+/// commands). HAP sends booleans for `On`, percentages for `Brightness`, and
+/// 0/1 for target door/lock state.
+struct RegistryWriteSink {
+    entities: Arc<Entities>,
+}
+
+impl CharacteristicWriteSink for RegistryWriteSink {
+    fn write(&self, write: &CharacteristicWrite) -> Result<(), HapError> {
+        let value = match (write.characteristic, &write.value) {
+            (HapCharacteristic::Brightness, _) => {
+                let level = write
+                    .value
+                    .as_u64()
+                    .or_else(|| write.value.as_f64().map(|f| f.round().max(0.0) as u64));
+                match level {
+                    Some(level) => level.to_string(),
+                    None => return Err(HapError::Protocol("invalid brightness value".into())),
+                }
+            }
+            (HapCharacteristic::TargetDoorState, _) => match write.value.as_u64() {
+                Some(0) => "open".to_string(),
+                Some(1) => "closed".to_string(),
+                _ => return Err(HapError::Protocol("invalid target door state".into())),
+            },
+            (HapCharacteristic::LockTargetState, _) => match write.value.as_u64() {
+                Some(0) => "unlock".to_string(),
+                Some(1) => "lock".to_string(),
+                _ => return Err(HapError::Protocol("invalid target lock state".into())),
+            },
+            _ => match &write.value {
+                serde_json::Value::Bool(true) => "on".to_string(),
+                serde_json::Value::Bool(false) => "off".to_string(),
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::String(text) => text.clone(),
+                _ => return Err(HapError::Protocol("unsupported characteristic value".into())),
+            },
+        };
+        self.entities
+            .set(&write.entity_id, &value)
+            .map(|_| ())
+            .map_err(|error| HapError::Protocol(format!("entity write failed: {error}")))
+    }
+}
+
 pub async fn start_homekit(
     config: &Config,
     entities: Arc<Entities>,
@@ -297,6 +343,9 @@ pub async fn start_homekit(
             max_body_bytes: 65536,
             request_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(5),
+            write_sink: Some(Arc::new(RegistryWriteSink {
+                entities: entities.clone(),
+            })),
         },
         bridge.clone(),
         Arc::new(provisioning.store),
@@ -361,5 +410,63 @@ pub struct HomeKitHandleGuard(pub HomeKitHandle);
 impl std::fmt::Debug for HomeKitHandleGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HomeKitHandleGuard(registered={})", self.0.registered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::{Entity, EntityPlatform};
+    use serde_json::json;
+
+    fn write(kind: HapCharacteristic, value: serde_json::Value) -> CharacteristicWrite {
+        CharacteristicWrite {
+            aid: 2,
+            iid: 8,
+            entity_id: "switch.garage".into(),
+            accessory_type: HapAccessoryType::Switch,
+            characteristic: kind,
+            value,
+        }
+    }
+
+    fn entities_with(state: EntityState) -> Arc<Entities> {
+        let entities = Arc::new(Entities::new());
+        let mut entity = Entity::new("switch.garage", "Garage", EntityPlatform::Mqtt);
+        entity.state = state;
+        entities.upsert(entity);
+        entities
+    }
+
+    #[test]
+    fn hap_on_write_round_trips_into_registry() {
+        let entities = entities_with(EntityState::Off);
+        let sink = RegistryWriteSink {
+            entities: entities.clone(),
+        };
+        sink.write(&write(HapCharacteristic::On, json!(true))).unwrap();
+        assert_eq!(entities.get("switch.garage").unwrap().state, EntityState::On);
+        sink.write(&write(HapCharacteristic::On, json!(false))).unwrap();
+        assert_eq!(entities.get("switch.garage").unwrap().state, EntityState::Off);
+    }
+
+    #[test]
+    fn hap_door_write_maps_to_open_close_vocabulary() {
+        let entities = entities_with(EntityState::Off);
+        let sink = RegistryWriteSink {
+            entities: entities.clone(),
+        };
+        let mut door = write(HapCharacteristic::TargetDoorState, json!(0));
+        door.accessory_type = HapAccessoryType::Door;
+        sink.write(&door).unwrap();
+        // "open" is an On-ish state in the registry vocabulary.
+        assert_eq!(entities.get("switch.garage").unwrap().state, EntityState::On);
+    }
+
+    #[test]
+    fn hap_write_for_unknown_entity_is_rejected() {
+        let entities = Arc::new(Entities::new());
+        let sink = RegistryWriteSink { entities };
+        assert!(sink.write(&write(HapCharacteristic::On, json!(true))).is_err());
     }
 }

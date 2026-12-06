@@ -47,5 +47,7 @@ pub use mdns::{HapServiceRecord, MdnsAdvertiser, NullAdvertiser};
 pub use pairing::{ControllerPairing, PairingStore, PairingStoreProvisioning, SetupCode};
 pub use ruview::RuViewToHapMapper;
 #[cfg(feature = "hap-server")]
-pub use server::{start_server, HapServerConfig, HapServerHandle};
+pub use server::{
+    start_server, CharacteristicWrite, CharacteristicWriteSink, HapServerConfig, HapServerHandle,
+};
 pub use session::{Session, SessionState};

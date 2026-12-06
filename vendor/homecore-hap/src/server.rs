@@ -32,7 +32,7 @@ const HAP_JSON: &str = "application/hap+json";
 const HAP_TLV: &str = "application/pairing+tlv8";
 
 /// Resource bounds for the HAP listener.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HapServerConfig {
     pub bind_addr: SocketAddr,
     pub max_connections: usize,
@@ -40,6 +40,9 @@ pub struct HapServerConfig {
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     pub shutdown_timeout: Duration,
+    /// Sink invoked when a controller writes a characteristic. Returning `Ok`
+    /// answers 204; `Err` answers -70402 (unable to write).
+    pub write_sink: Option<Arc<dyn CharacteristicWriteSink>>,
 }
 
 impl Default for HapServerConfig {
@@ -51,6 +54,7 @@ impl Default for HapServerConfig {
             max_body_bytes: 64 * 1024,
             request_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(5),
+            write_sink: None,
         }
     }
 }
@@ -69,6 +73,33 @@ impl HapServerConfig {
         }
         Ok(())
     }
+}
+
+impl std::fmt::Debug for HapServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HapServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("max_connections", &self.max_connections)
+            .field("write_sink", &self.write_sink.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A controller write to a characteristic (`PUT /characteristics`).
+#[derive(Debug, Clone)]
+pub struct CharacteristicWrite {
+    pub aid: u64,
+    pub iid: u64,
+    pub entity_id: String,
+    pub accessory_type: HapAccessoryType,
+    pub characteristic: HapCharacteristic,
+    pub value: Value,
+}
+
+/// Receives controller writes. Implementations translate HAP characteristics
+/// into their own service calls (e.g. an MQTT publish).
+pub trait CharacteristicWriteSink: Send + Sync + 'static {
+    fn write(&self, write: &CharacteristicWrite) -> Result<(), HapError>;
 }
 
 /// Running server handle. Dropping it aborts the listener; [`shutdown`] also
@@ -203,10 +234,12 @@ async fn run_listener(
                 let pairings = pairings.clone();
                 let discovery = discovery.clone();
                 let limits = config.clone();
+                let sink = config.write_sink.clone();
                 connections.spawn(async move {
                     let _permit = permit;
                     if let Err(error) =
-                        serve_connection(stream, peer, limits, bridge, pairings, discovery).await
+                        serve_connection(stream, peer, limits, bridge, pairings, discovery, sink)
+                            .await
                     {
                         tracing::debug!(%peer, %error, "HAP connection closed");
                     }
@@ -264,6 +297,7 @@ async fn serve_connection(
     bridge: HapBridge,
     pairings: Arc<PairingStore>,
     discovery: Arc<DiscoveryState>,
+    write_sink: Option<Arc<dyn CharacteristicWriteSink>>,
 ) -> Result<(), HapError> {
     let mut buffer = ConnectionBuffer::default();
     let mut session = Session::new();
@@ -307,6 +341,7 @@ async fn serve_connection(
                     &pairings,
                     &discovery,
                     &mut subscriptions,
+                    write_sink.as_ref(),
                 ).await;
                 write_response(
                     &mut stream,
@@ -595,6 +630,7 @@ async fn dispatch_request(
     pairings: &Arc<PairingStore>,
     discovery: &DiscoveryState,
     subscriptions: &mut HashSet<(u64, u64)>,
+    write_sink: Option<&Arc<dyn CharacteristicWriteSink>>,
 ) -> DispatchResult {
     let (pair_setup, pair_verify) = pair_protocols;
     tracing::debug!(
@@ -681,9 +717,11 @@ async fn dispatch_request(
         ("GET", "/characteristics") => {
             DispatchResult::keep(characteristics_response(&request.target, bridge))
         }
-        ("PUT", "/characteristics") => DispatchResult::keep(characteristic_subscription_response(
+        ("PUT", "/characteristics") => DispatchResult::keep(characteristics_write_response(
             &request.body,
+            bridge,
             subscriptions,
+            write_sink,
         )),
         ("POST", "/pairings") => {
             pairings_response(&request.body, session, pairings, discovery).await
@@ -825,7 +863,7 @@ fn accessories_json(bridge: &HapBridge) -> Value {
             characteristics.push(json!({
                 "iid": 8 + index as u64,
                 "type": characteristic_type(*kind),
-                "perms": ["pr", "ev"],
+                "perms": if is_writable(*kind) { vec!["pr", "pw", "ev"] } else { vec!["pr", "ev"] },
                 "format": characteristic_format(value),
                 "value": characteristic_value(value),
             }));
@@ -904,6 +942,111 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
     Response::json(207, json!({"characteristics": values}))
 }
 
+/// `PUT /characteristics` carries either a subscription (`ev`) or an actual
+/// write (`value`). Writes are forwarded to the configured sink so a controller
+/// can actually change a device.
+fn characteristics_write_response(
+    body: &[u8],
+    bridge: &HapBridge,
+    subscriptions: &mut HashSet<(u64, u64)>,
+    write_sink: Option<&Arc<dyn CharacteristicWriteSink>>,
+) -> Response {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return Response::plain(400, b"invalid characteristic JSON".to_vec());
+    };
+    let Some(items) = value.get("characteristics").and_then(Value::as_array) else {
+        return Response::plain(400, b"missing characteristics array".to_vec());
+    };
+    if items.len() > 128 {
+        return Response::plain(400, b"too many characteristic writes".to_vec());
+    }
+
+    let accessories = indexed_accessories(bridge);
+    let mut statuses: Vec<Value> = Vec::with_capacity(items.len());
+
+    for item in items {
+        let Some(aid) = item.get("aid").and_then(Value::as_u64) else {
+            statuses.push(json!({"status": -70402}));
+            continue;
+        };
+        let Some(iid) = item.get("iid").and_then(Value::as_u64) else {
+            statuses.push(json!({"aid": aid, "status": -70402}));
+            continue;
+        };
+
+        // Subscription requests carry `ev` and no `value`.
+        if let Some(enabled) = item.get("ev").and_then(Value::as_bool) {
+            if enabled {
+                subscriptions.insert((aid, iid));
+            } else {
+                subscriptions.remove(&(aid, iid));
+            }
+            statuses.push(json!({"aid": aid, "iid": iid, "status": 0}));
+            continue;
+        }
+
+        let Some(written) = item.get("value") else {
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70402}));
+            continue;
+        };
+
+        let Some((_, accessory)) = accessories.iter().find(|(candidate, _)| *candidate == aid)
+        else {
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
+            continue;
+        };
+        let Some((characteristic, _)) = accessory
+            .mapping
+            .characteristics
+            .get(iid.saturating_sub(8) as usize)
+        else {
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
+            continue;
+        };
+
+        let Some(sink) = write_sink else {
+            tracing::debug!(
+                entity = %accessory.entity_id,
+                ?characteristic,
+                "HAP characteristic write with no sink configured"
+            );
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70402}));
+            continue;
+        };
+
+        let write = CharacteristicWrite {
+            aid,
+            iid,
+            entity_id: accessory.entity_id.as_str().to_owned(),
+            accessory_type: accessory.accessory_type,
+            characteristic: characteristic.clone(),
+            value: written.clone(),
+        };
+        match sink.write(&write) {
+            Ok(()) => {
+                tracing::debug!(
+                    entity = %write.entity_id,
+                    ?write.characteristic,
+                    value = %write.value,
+                    "HAP characteristic write accepted"
+                );
+                statuses.push(json!({"aid": aid, "iid": iid, "status": 0}));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    entity = %write.entity_id,
+                    ?write.characteristic,
+                    %error,
+                    "HAP characteristic write rejected"
+                );
+                statuses.push(json!({"aid": aid, "iid": iid, "status": -70402}));
+            }
+        }
+    }
+
+    Response::json(207, json!({"characteristics": statuses}))
+}
+
 fn characteristic_subscription_response(
     body: &[u8],
     subscriptions: &mut HashSet<(u64, u64)>,
@@ -975,6 +1118,17 @@ fn characteristic_value(value: &HapCharacteristicValue) -> Value {
     }
 }
 
+/// Characteristics the Home app may write (everything else is a sensor).
+fn is_writable(kind: HapCharacteristic) -> bool {
+    matches!(
+        kind,
+        HapCharacteristic::On
+            | HapCharacteristic::Brightness
+            | HapCharacteristic::TargetDoorState
+            | HapCharacteristic::LockTargetState
+    )
+}
+
 fn characteristic_format(value: &HapCharacteristicValue) -> &'static str {
     match value {
         HapCharacteristicValue::Bool(_) => "bool",
@@ -1010,7 +1164,9 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::LeakDetected => "70",
         HapCharacteristic::ContactSensorState => "6A",
         HapCharacteristic::CurrentDoorState => "E",
+        HapCharacteristic::TargetDoorState => "32",
         HapCharacteristic::LockCurrentState => "1D",
+        HapCharacteristic::LockTargetState => "1E",
         HapCharacteristic::SecuritySystemCurrentState => "66",
     }
 }
@@ -1416,6 +1572,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
         )
         .await;
         assert_eq!(response.response.status, 200);
@@ -1435,6 +1592,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
         )
         .await;
         assert_eq!(response.response.status, 204);
@@ -1490,6 +1648,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
         )
         .await;
         assert_eq!(
@@ -1516,6 +1675,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
         )
         .await;
         assert!(result.close_after_response);

@@ -181,10 +181,18 @@ impl EntityToAccessoryMapper {
         };
         Ok(AccessoryMapping {
             accessory_type: HapAccessoryType::Door,
-            characteristics: vec![(
-                HapCharacteristic::CurrentDoorState,
-                HapCharacteristicValue::UInt8(door_state),
-            )],
+            characteristics: vec![
+                (
+                    HapCharacteristic::CurrentDoorState,
+                    HapCharacteristicValue::UInt8(door_state),
+                ),
+                (
+                    // The Home app drives covers through the target state;
+                    // without it the accessory is read-only and taps fail.
+                    HapCharacteristic::TargetDoorState,
+                    HapCharacteristicValue::UInt8(if door_state == 0 { 0 } else { 1 }),
+                ),
+            ],
         })
     }
 
@@ -196,10 +204,16 @@ impl EntityToAccessoryMapper {
         };
         Ok(AccessoryMapping {
             accessory_type: HapAccessoryType::Lock,
-            characteristics: vec![(
-                HapCharacteristic::LockCurrentState,
-                HapCharacteristicValue::UInt8(lock_state),
-            )],
+            characteristics: vec![
+                (
+                    HapCharacteristic::LockCurrentState,
+                    HapCharacteristicValue::UInt8(lock_state),
+                ),
+                (
+                    HapCharacteristic::LockTargetState,
+                    HapCharacteristicValue::UInt8(if lock_state == 0 { 0 } else { 1 }),
+                ),
+            ],
         })
     }
 }

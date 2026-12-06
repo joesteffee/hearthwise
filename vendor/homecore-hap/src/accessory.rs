@@ -77,10 +77,14 @@ pub enum HapCharacteristic {
     LeakDetected,
     /// `ContactSensorState` (uint8, 0=in contact, 1=not in contact).
     ContactSensorState,
-    /// `CurrentDoorState` (uint8, HAP §9.30).
+    /// `CurrentDoorState` (uint8, HAP §9.30). Read-only.
     CurrentDoorState,
-    /// `LockCurrentState` (uint8, HAP §9.56).
+    /// `TargetDoorState` (uint8, HAP §9.30). Writable: 0=open, 1=closed.
+    TargetDoorState,
+    /// `LockCurrentState` (uint8, HAP §9.56). Read-only.
     LockCurrentState,
+    /// `LockTargetState` (uint8, HAP §9.56). Writable: 0=unsecured, 1=secured.
+    LockTargetState,
     /// `SecuritySystemCurrentState` (uint8, HAP §9.97).
     SecuritySystemCurrentState,
 }
