@@ -4,6 +4,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY src ./src
+# src/web.rs embeds the UI with include_str!("../static/..."), so the assets
+# must be present at build time or the lib fails to compile.
+COPY static ./static
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
