@@ -573,6 +573,12 @@ pub async fn start_homekit(
     tokio::spawn(async move {
         let mut registered_ids = registered_ids;
         let mut last_advertise: Option<std::time::Instant> = None;
+        // `c#` value most recently published. `update_accessory` can change an
+        // accessory's characteristic set (a light gains Brightness the moment
+        // its level arrives), which changes /accessories without adding or
+        // removing anything — so a mirror must trigger a re-advertise too, not
+        // just a late registration.
+        let mut advertised_number = task_bridge.configuration_number();
         loop {
             match changed_rx.recv().await {
                 Ok(change) => {
@@ -584,6 +590,34 @@ pub async fn start_homekit(
                         // Already registered at startup or earlier — mirror.
                         if task_bridge.update_accessory(&homecore_id, &state).is_err() {
                             debug!("homekit: update_accessory skipped for {}", change.entity_id);
+                            continue;
+                        }
+                        // Mirroring can extend the characteristic set (a light
+                        // registered before its first brightness report had
+                        // only On; it now also has Brightness). Publish the new
+                        // `c#` or the controller keeps the old, dimmer-less
+                        // service definition and renders the light as a switch.
+                        let mirrored_number = task_bridge.configuration_number();
+                        if mirrored_number != advertised_number {
+                            advertised_number = mirrored_number;
+                            let should_advertise = match last_advertise {
+                                Some(at) if at.elapsed() < ADVERTISE_DEBOUNCE => false,
+                                _ => true,
+                            };
+                            if should_advertise {
+                                last_advertise = Some(std::time::Instant::now());
+                                if let Err(e) =
+                                    mdns.update_configuration_number(mirrored_number).await
+                                {
+                                    warn!(
+                                        "homekit: could not re-advertise after update c#={mirrored_number}: {e}"
+                                    );
+                                }
+                                info!(
+                                    "homekit: accessory layout changed for {:?} (c#={mirrored_number})",
+                                    entity.id
+                                );
+                            }
                         }
                         continue;
                     }
@@ -608,6 +642,7 @@ pub async fn start_homekit(
                             if should_advertise {
                                 last_advertise = Some(std::time::Instant::now());
                                 let c_number = task_bridge.configuration_number();
+                                advertised_number = c_number;
                                 if let Err(e) = mdns.update_configuration_number(c_number).await {
                                     warn!("homekit: could not re-advertise c#={c_number}: {e}");
                                 }
