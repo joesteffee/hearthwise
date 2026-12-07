@@ -330,7 +330,10 @@ impl DiscoveryState {
         if record.configuration_number == configuration_number {
             return Ok(());
         }
-        self.advertiser.retract(&record.instance_name).await?;
+        // Re-register in place: mdns_sd replaces a known fullname and
+        // re-announces it. Retracting first would publish a TTL-0 goodbye that
+        // peers honour immediately, briefly making the accessory undiscoverable
+        // — and on a paired controller that reads as "No Response".
         let mut next = record.clone();
         next.configuration_number = configuration_number;
         self.advertiser.advertise(&next).await?;

@@ -222,6 +222,11 @@ impl MdnsAdvertiser for MdnsSdAdvertiser {
     async fn advertise(&self, record: &HapServiceRecord) -> Result<(), HapError> {
         let info = self.service_info(record)?;
         let fullname = info.get_fullname().to_owned();
+        // Registering an already-known fullname REPLACES the record and
+        // re-announces it, which is exactly right for a TXT-only change such as
+        // `c#`. Never retract first for that: an unregister publishes a TTL-0
+        // goodbye that peers act on immediately, so a retract+register pair can
+        // leave the service missing from caches until the next announce.
         self.daemon
             .register(info)
             .map_err(|error| HapError::MdnsError(error.to_string()))?;
@@ -239,9 +244,15 @@ impl MdnsAdvertiser for MdnsSdAdvertiser {
             .map_err(|_| HapError::MdnsError("registration lock poisoned".into()))?
             .remove(instance_name);
         if let Some(fullname) = fullname {
-            self.daemon
+            // `unregister` hands back the status receiver the daemon uses to
+            // report the goodbye. Dropping it makes that send fail with
+            // "sending on a closed channel", and the goodbye never goes out —
+            // so the name can be left half-removed. Wait for the status.
+            let status = self
+                .daemon
                 .unregister(&fullname)
                 .map_err(|error| HapError::MdnsError(error.to_string()))?;
+            let _ = tokio::task::spawn_blocking(move || status.recv_timeout(std::time::Duration::from_secs(2))).await;
         }
         Ok(())
     }
