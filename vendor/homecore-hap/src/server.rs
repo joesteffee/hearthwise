@@ -104,16 +104,54 @@ pub trait CharacteristicWriteSink: Send + Sync + 'static {
 
 /// Running server handle. Dropping it aborts the listener; [`shutdown`] also
 /// retracts mDNS and waits for connection tasks within the configured bound.
+/// Cloneable control surface for the mDNS advertisement.
+///
+/// Kept separate from [`HapServerHandle`] (which owns the shutdown channel and
+/// the listener task) so a background task can re-advertise after registering
+/// an accessory that arrived after startup.
+#[derive(Clone)]
+pub struct MdnsControl {
+    discovery: Arc<DiscoveryState>,
+}
+
+impl MdnsControl {
+    /// Re-advertise with a new configuration number so a paired controller
+    /// re-reads `GET /accessories`.
+    pub async fn update_configuration_number(
+        &self,
+        configuration_number: u32,
+    ) -> Result<(), HapError> {
+        self.discovery.set_configuration_number(configuration_number).await
+    }
+}
+
 pub struct HapServerHandle {
     local_addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<(), HapError>>>,
     shutdown_timeout: Duration,
+    discovery: Arc<DiscoveryState>,
 }
 
 impl HapServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Cheap, cloneable handle for re-advertising without touching the server
+    /// lifecycle. The state-change mirror task needs this to announce a layout
+    /// change from a background task while the handle stays owned by the app.
+    pub fn mdns_control(&self) -> MdnsControl {
+        MdnsControl { discovery: self.discovery.clone() }
+    }
+
+    /// Update the advertised configuration number (`c#`) without disturbing
+    /// pairing state. Call this after registering or removing accessories: a
+    /// controller re-reads `GET /accessories` only when `c#` changes, so this
+    /// is what makes a layout change visible instead of leaving the client on
+    /// a stale accessory table.
+    pub async fn update_configuration_number(&self, configuration_number: u32) -> Result<(), HapError> {
+        self.discovery.set_configuration_number(configuration_number).await
     }
 
     pub async fn shutdown(mut self) -> Result<(), HapError> {
@@ -187,10 +225,11 @@ pub async fn start_server(
         task_config,
         bridge,
         pairings,
-        discovery,
+        discovery.clone(),
         shutdown_rx,
     ));
     Ok(HapServerHandle {
+        discovery,
         local_addr,
         shutdown: Some(shutdown_tx),
         task: Some(task),
@@ -279,6 +318,21 @@ impl DiscoveryState {
         self.advertiser.retract(&record.instance_name).await?;
         let mut next = record.clone();
         next.paired = paired;
+        self.advertiser.advertise(&next).await?;
+        *record = next;
+        Ok(())
+    }
+
+    /// Re-advertise with a new configuration number so a paired controller
+    /// notices the accessory layout changed and re-reads `GET /accessories`.
+    async fn set_configuration_number(&self, configuration_number: u32) -> Result<(), HapError> {
+        let mut record = self.record.lock().await;
+        if record.configuration_number == configuration_number {
+            return Ok(());
+        }
+        self.advertiser.retract(&record.instance_name).await?;
+        let mut next = record.clone();
+        next.configuration_number = configuration_number;
         self.advertiser.advertise(&next).await?;
         *record = next;
         Ok(())
@@ -946,11 +1000,14 @@ fn accessory_information(iid: u64, name: &str) -> Value {
 
 fn indexed_accessories(bridge: &HapBridge) -> Vec<(u64, ExposedAccessory)> {
     let mut accessories = bridge.running_accessories();
-    accessories.sort_by(|left, right| left.entity_id.as_str().cmp(right.entity_id.as_str()));
+    // Sort by aid, not by entity id: the aid is the stable identity a
+    // controller caches (rooms/names attach to it), so it must be the thing
+    // that defines position. Sorting by entity_id and renumbering positionally
+    // would reassign aids whenever the exposed set changed.
+    accessories.sort_by_key(|accessory| accessory.aid);
     accessories
         .into_iter()
-        .enumerate()
-        .map(|(index, accessory)| (index as u64 + 2, accessory))
+        .map(|accessory| (accessory.aid, accessory))
         .collect()
 }
 
@@ -1275,6 +1332,66 @@ mod tests {
     use homecore::entity::{EntityId, State};
     use homecore::event::Context;
     use x25519_dalek::{PublicKey, StaticSecret};
+
+    /// The bug this pins: aids used to be assigned by position in the sorted
+    /// exposed set, so registering an entity that sorted earlier shifted every
+    /// later accessory's aid. A paired controller caches aid -> accessory, so
+    /// it then polls aids that resolve to different devices (or to nothing),
+    /// and Apple Home renders "No Response" for everything that moved.
+    #[test]
+    fn characteristics_response_uses_stable_aids() {
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        let occupancy = EntityId::parse("binary_sensor.room_occupancy").unwrap();
+        let occupancy_state = State::new(
+            occupancy.clone(),
+            "on",
+            json!({"device_class": "occupancy"}),
+            Context::default(),
+        );
+        bridge.add_accessory(&occupancy, &occupancy_state).unwrap();
+        let occupancy_aid = bridge.aid_for(&occupancy);
+
+        // "binary_sensor.a_room" sorts before it, which is exactly what used to
+        // push the occupancy sensor down one aid.
+        let early = EntityId::parse("binary_sensor.a_room").unwrap();
+        let early_state = State::new(
+            early.clone(),
+            "off",
+            json!({"device_class": "occupancy"}),
+            Context::default(),
+        );
+        bridge.add_accessory(&early, &early_state).unwrap();
+
+        assert_eq!(
+            bridge.aid_for(&occupancy),
+            occupancy_aid,
+            "an existing accessory must keep its aid when another is added"
+        );
+        assert_ne!(
+            bridge.aid_for(&early),
+            occupancy_aid,
+            "the new accessory must get its own aid"
+        );
+
+        // The occupancy sensor's OccupancyDetected characteristic (iid 8) must
+        // still resolve at its own aid — this is the exact request the Home app
+        // makes, and answering -70409 is what draws "No Response".
+        let body = characteristics_response(
+            &format!("/characteristics?id={occupancy_aid}.8"),
+            &bridge,
+        );
+        let body = String::from_utf8(body.body).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let first = &parsed["characteristics"][0];
+        assert_eq!(first["aid"], json!(occupancy_aid));
+        assert_eq!(first["iid"], json!(8));
+        assert!(first.get("status").is_none(), "no error status for a known aid/iid");
+        assert_eq!(first["value"], json!(1), "occupancy is on");
+    }
 
     fn bridge() -> HapBridge {
         let bridge = HapBridge::new(HapServiceRecord::bridge(

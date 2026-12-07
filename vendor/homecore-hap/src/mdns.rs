@@ -69,6 +69,14 @@ impl HapServiceRecord {
         }
     }
 
+    /// Set the configuration number (`c#`). Controllers re-read
+    /// `GET /accessories` only when this value changes, so it must change
+    /// exactly when the accessory layout does.
+    pub fn with_configuration_number(mut self, configuration_number: u32) -> Self {
+        self.configuration_number = configuration_number;
+        self
+    }
+
     fn validate(&self) -> Result<(), HapError> {
         if self.instance_name.is_empty() || self.instance_name.len() > 63 {
             return Err(HapError::MdnsError(

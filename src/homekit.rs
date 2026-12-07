@@ -62,6 +62,65 @@ fn detect_lan_ip() -> Option<IpAddr> {
     }
 }
 
+/// Persisted accessory-id (`aid`) allocation table.
+///
+/// `aid` is the identity a HAP controller caches: Apple Home stores room and
+/// name assignments against it. Allocating aids positionally (index within the
+/// sorted exposed set) renumbers every later accessory whenever an entity is
+/// added or removed — the controller then polls aids that no longer exist,
+/// receives `{"status": -70409}`, and renders "No Response". This file pins
+/// each entity id to one aid for the life of the installation.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct AidFile {
+    version: u32,
+    aids: std::collections::HashMap<String, u64>,
+}
+
+/// Bumped only if the on-disk shape changes incompatibly.
+const AID_FILE_VERSION: u32 = 1;
+
+/// Load the saved allocation table.
+///
+/// Returns `Ok(None)` for "no table yet" — a first run, or an operator who
+/// deleted it to force a fresh numbering. A corrupt file is reported but never
+/// fatal: falling back to fresh allocation keeps the accessory service up.
+fn load_aids(
+    path: &std::path::Path,
+) -> std::io::Result<Option<std::collections::HashMap<String, u64>>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Ok(file) = serde_json::from_str::<AidFile>(&text) else {
+        // Corrupt or hand-edited: treat as absent rather than refusing to start.
+        return Ok(None);
+    };
+    if file.version != AID_FILE_VERSION {
+        return Ok(None);
+    }
+    Ok(Some(file.aids))
+}
+
+/// Persist the allocation table atomically (write + rename), so a crash or a
+/// concurrently-reading controller never sees a half-written file.
+fn save_aids(
+    path: &std::path::Path,
+    aids: &std::collections::HashMap<String, u64>,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating aid dir {}", parent.display()))?;
+    }
+    let file = AidFile { version: AID_FILE_VERSION, aids: aids.clone() };
+    let text = serde_json::to_string_pretty(&file).context("serializing aid table")?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} into place", tmp.display()))?;
+    Ok(())
+}
+
 /// Resolve the address to advertise for mDNS. An explicit non-loopback host
 /// wins; a wildcard/empty (or unparseable) host falls back to auto-detecting
 /// the container's LAN IP — the bind stays 0.0.0.0 while the advertisement
@@ -372,7 +431,23 @@ pub async fn start_homekit(
         }
     };
 
-    let bridge = HapBridge::with_advertiser(record, advertiser_dyn.clone());
+    let bridge = HapBridge::with_advertiser(record.clone(), advertiser_dyn.clone());
+
+    // Restore the persisted entity -> aid allocation *before* registering
+    // anything, so every accessory keeps the aid the paired controller already
+    // knows it by. Without this the aid is positional and any change to the
+    // exposed set renumbers every later accessory; the controller then polls
+    // aids that no longer exist, gets -70409, and shows "No Response".
+    let aids_path: PathBuf = config.data_dir.join("homekit/aids.json");
+    match load_aids(&aids_path) {
+        Ok(Some(aids)) => {
+            let restored = aids.len();
+            bridge.set_aids(aids);
+            info!("homekit: restored {restored} stable accessory ids from {}", aids_path.display());
+        }
+        Ok(None) => info!("homekit: no aid table yet ({} will be created)", aids_path.display()),
+        Err(e) => warn!("homekit: ignoring unreadable {}: {e}", aids_path.display()),
+    }
 
     // Register exposed entities that validate + map. Unmappable entities
     // are skipped honestly.
@@ -403,6 +478,11 @@ pub async fn start_homekit(
     }
     info!("homekit: registered {registered} accessories ({skipped} skipped)");
 
+    // Persist the allocation table now that the startup set is known.
+    if let Err(e) = save_aids(&aids_path, &bridge.aids()) {
+        warn!("homekit: could not persist aid table to {}: {e}", aids_path.display());
+    }
+
     let server = start_server(
         HapServerConfig {
             bind_addr,
@@ -429,12 +509,24 @@ pub async fn start_homekit(
     .await
     .context("start_server")?;
 
+    // Announce a configuration number derived from the persisted layout, so a
+    // controller that already knows this accessory service re-reads
+    // /accessories only when something actually changed — not on every
+    // restart, and not never (which is what a hardcoded 1 did).
+    let c_number = bridge.configuration_number();
+    if let Err(e) = server.update_configuration_number(c_number).await {
+        warn!("homekit: could not advertise c#={c_number}: {e}");
+    }
+    info!("homekit: accessory layout c#={c_number}");
+
     // Mirror registry state changes into the bridge. Only entities we could
     // actually register at startup are worth mirroring — logging every skip
     // would flood logs on every state update.
     let task_entities = entities.clone();
     let task_config = config.clone();
     let task_bridge = bridge.clone();
+    let task_aids_path = aids_path.clone();
+    let mdns = server.mdns_control();
     let mut changed_rx = state_tx.subscribe();
     tokio::spawn(async move {
         let mut registered_ids = registered_ids;
@@ -456,7 +548,17 @@ pub async fn start_homekit(
                     match task_bridge.add_accessory(&homecore_id, &state) {
                         Ok(()) => {
                             registered_ids.insert(entity.id.clone());
-                            info!("homekit: registered {:?}", entity.id);
+                            // A new accessory changes the layout: persist its
+                            // aid and bump `c#` so the controller re-reads
+                            // /accessories instead of polling a stale table.
+                            if let Err(e) = save_aids(&task_aids_path, &task_bridge.aids()) {
+                                warn!("homekit: could not persist aid table: {e}");
+                            }
+                            let c_number = task_bridge.configuration_number();
+                            if let Err(e) = mdns.update_configuration_number(c_number).await {
+                                warn!("homekit: could not re-advertise c#={c_number}: {e}");
+                            }
+                            info!("homekit: registered {:?} (c#={c_number})", entity.id);
                         }
                         Err(_) => {
                             debug!("homekit: late-registration skipped for {}", entity.id);

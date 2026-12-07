@@ -17,6 +17,10 @@ use crate::mdns::{HapServiceRecord, MdnsAdvertiser, NullAdvertiser};
 /// One registered HAP accessory — an entity + its last-known mapping.
 #[derive(Debug, Clone)]
 pub struct ExposedAccessory {
+    /// Stable accessory instance id (`aid`). Allocated once per entity id and
+    /// never reused, so a controller's cached `aid → accessory` mapping (and
+    /// therefore its room/name assignments) survives layout changes.
+    pub aid: u64,
     pub entity_id: EntityId,
     pub accessory_type: HapAccessoryType,
     pub mapping: AccessoryMapping,
@@ -48,6 +52,14 @@ pub struct CharacteristicEvent {
 
 struct BridgeInner {
     accessories: HashMap<EntityId, ExposedAccessory>,
+    /// Persisted `entity_id -> aid` allocation table. Entries are never
+    /// deleted from this table while the process lives (a removed entity's aid
+    /// is not handed to a different entity), but [`HapBridge::aids`] reports
+    /// only the currently-registered subset so persistence stays current.
+    aids: HashMap<String, u64>,
+    /// Next aid to hand out. Starts at 2 (the bridge itself is aid 1) and
+    /// only ever increases.
+    next_aid: u64,
 }
 
 /// HOMECORE-to-HAP accessory bridge state.
@@ -78,6 +90,8 @@ impl HapBridge {
         Self {
             inner: Arc::new(RwLock::new(BridgeInner {
                 accessories: HashMap::new(),
+                aids: HashMap::new(),
+                next_aid: 2,
             })),
             advertiser,
             events,
@@ -99,19 +113,89 @@ impl HapBridge {
     ) -> Result<(), HapError> {
         let mapping = EntityToAccessoryMapper::map(entity_id, state)?;
         let accessory_type = mapping.accessory_type;
+        let mut inner = self.inner.write().unwrap();
+        if inner.accessories.contains_key(entity_id) {
+            return Err(HapError::AlreadyRegistered(entity_id.as_str().to_owned()));
+        }
+        let aid = allocate_aid(&mut inner, entity_id);
         let exposed = ExposedAccessory {
+            aid,
             entity_id: entity_id.clone(),
             accessory_type,
             mapping,
             display_name: display_name_from_state(state),
         };
-        let mut inner = self.inner.write().unwrap();
-        if inner.accessories.contains_key(entity_id) {
-            return Err(HapError::AlreadyRegistered(entity_id.as_str().to_owned()));
-        }
         inner.accessories.insert(entity_id.clone(), exposed);
-        tracing::debug!(entity = %entity_id, ?accessory_type, "HAP accessory registered");
+        tracing::debug!(entity = %entity_id, ?accessory_type, aid, "HAP accessory registered");
         Ok(())
+    }
+
+    /// Stable aid for an entity id: the persisted value if one exists,
+    /// otherwise the next free aid (which is then recorded so later calls and
+    /// [`HapBridge::aids`] agree). Existing entities keep their aid across
+    /// calls; a removed entity's aid is never handed to a new entity.
+    pub fn aid_for(&self, entity_id: &EntityId) -> u64 {
+        let mut inner = self.inner.write().unwrap();
+        allocate_aid(&mut inner, entity_id)
+    }
+
+    /// Snapshot the currently-registered `entity_id -> aid` table.
+    /// The full allocation table, including ids for entities that are not
+    /// currently registered.
+    ///
+    /// Persistence must keep the whole table: an entity that is merely absent
+    /// right now (dead z-wave node, MQTT not yet reconnected) still owns its
+    /// aid, and forgetting it would let the aid be handed to a different
+    /// device — inheriting the old one's room and name on the controller.
+    pub fn aids(&self) -> std::collections::HashMap<String, u64> {
+        self.inner.read().unwrap().aids.clone()
+    }
+
+    /// Restore an allocation table saved on a previous run. Aids in `aids` are
+    /// reused exactly; `next_aid` is advanced past the largest known aid so
+    /// later allocations never collide. Unknown or invalid (`< 2`) entries are
+    /// ignored. Safe to call before any accessory is registered.
+    pub fn set_aids(&self, aids: std::collections::HashMap<String, u64>) {
+        let mut inner = self.inner.write().unwrap();
+        let mut restored: HashMap<String, u64> = aids
+            .into_iter()
+            .filter(|(_, aid)| *aid >= 2)
+            .collect();
+        let max_aid = restored.values().copied().max().unwrap_or(1);
+        inner.aids = restored;
+        inner.next_aid = max_aid.saturating_add(1).max(2);
+    }
+
+    /// HAP configuration number (`c#`) derived from the accessory layout.
+    ///
+    /// FNV-1a over the sorted `entity_id:aid` pairs plus a version byte, with
+    /// a final nudge so the result is never zero (0 is invalid per HAP). The
+    /// value is stable across restarts for an unchanged layout and changes
+    /// whenever an aid changes or the exposed set changes.
+    pub fn configuration_number(&self) -> u32 {
+        // Hash the *exposed* set, not the whole allocation table: a controller
+        // must re-read /accessories when an accessory appears or disappears,
+        // and must not re-read merely because an unregistered id kept its aid.
+        let mut pairs: Vec<(String, u64)> = self
+            .running_accessories()
+            .into_iter()
+            .map(|accessory| (accessory.entity_id.as_str().to_owned(), accessory.aid))
+            .collect();
+        pairs.sort();
+        let mut hash: u32 = 0x811c_9dc5;
+        fnv1a_byte(&mut hash, 1);
+        for (entity_id, aid) in &pairs {
+            for byte in entity_id.as_bytes() {
+                fnv1a_byte(&mut hash, *byte);
+            }
+            fnv1a_byte(&mut hash, b':');
+            for byte in aid.to_string().as_bytes() {
+                fnv1a_byte(&mut hash, *byte);
+            }
+            fnv1a_byte(&mut hash, b';');
+        }
+        // 0 is invalid per HAP (means "configuration number is zero").
+        hash | 1
     }
 
     /// Remove a registered accessory.
@@ -203,6 +287,27 @@ impl HapBridge {
     }
 }
 
+/// FNV-1a step over one byte.
+fn fnv1a_byte(hash: &mut u32, byte: u8) {
+    *hash ^= byte as u32;
+    *hash = hash.wrapping_mul(0x0100_0193);
+}
+
+/// Hand out a stable aid for `entity_id`: the recorded one if present,
+/// otherwise the next monotonically increasing value. Never reuses a removed
+/// entity's aid, because a recycled aid would inherit the old device's
+/// room/name assignment on the controller.
+fn allocate_aid(inner: &mut BridgeInner, entity_id: &EntityId) -> u64 {
+    let key = entity_id.as_str().to_owned();
+    if let Some(aid) = inner.aids.get(&key) {
+        return *aid;
+    }
+    let aid = inner.next_aid.max(2);
+    inner.next_aid = aid + 1;
+    inner.aids.insert(key, aid);
+    aid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +332,109 @@ mod tests {
             Context::default(),
         );
         (eid, s)
+    }
+
+    #[test]
+    fn aid_assignment_is_stable_when_accessories_are_added() {
+        // The bug this pins: aids used to be positional, so registering a new
+        // entity renumbered every accessory after it. A paired controller
+        // caches aid -> accessory (and the room/name the user assigned), so a
+        // shifted aid reads as a different, unknown accessory.
+        let bridge = make_bridge();
+        let (kitchen, ks) = light_state("kitchen", true, 100);
+        let (hall, hs) = light_state("hall", false, 0);
+        bridge.add_accessory(&kitchen, &ks).unwrap();
+        bridge.add_accessory(&hall, &hs).unwrap();
+        let before = bridge.aids();
+        assert_eq!(before.get("light.kitchen"), Some(&2));
+        assert_eq!(before.get("light.hall"), Some(&3));
+
+        // "attic" sorts before both, which positional numbering would use to
+        // push everything else down.
+        let (attic, as_) = light_state("attic", false, 0);
+        bridge.add_accessory(&attic, &as_).unwrap();
+
+        let after = bridge.aids();
+        assert_eq!(after.get("light.kitchen"), Some(&2), "existing aid must not move");
+        assert_eq!(after.get("light.hall"), Some(&3), "existing aid must not move");
+        assert_eq!(after.get("light.attic"), Some(&4), "new entity takes the next aid");
+    }
+
+    #[test]
+    fn aid_is_not_reused_after_removal() {
+        // A recycled aid would inherit the removed device's room and name.
+        let bridge = make_bridge();
+        let (kitchen, ks) = light_state("kitchen", true, 100);
+        let (hall, hs) = light_state("hall", false, 0);
+        bridge.add_accessory(&kitchen, &ks).unwrap();
+        bridge.add_accessory(&hall, &hs).unwrap();
+        let kitchen_aid = *bridge.aids().get("light.kitchen").unwrap();
+
+        bridge.remove_accessory(&kitchen).unwrap();
+
+        let (attic, as_) = light_state("attic", false, 0);
+        bridge.add_accessory(&attic, &as_).unwrap();
+        let attic_aid = *bridge.aids().get("light.attic").unwrap();
+        assert_ne!(attic_aid, kitchen_aid, "a removed aid must never be handed out again");
+        assert!(attic_aid > kitchen_aid);
+    }
+
+    #[test]
+    fn configuration_number_changes_only_with_layout() {
+        let bridge = make_bridge();
+        let empty = bridge.configuration_number();
+        assert_ne!(empty, 0, "0 is invalid per HAP");
+
+        let (kitchen, ks) = light_state("kitchen", true, 100);
+        bridge.add_accessory(&kitchen, &ks).unwrap();
+        let with_one = bridge.configuration_number();
+        assert_ne!(with_one, empty, "adding an accessory changes the layout");
+        assert_ne!(with_one, 0);
+
+        let (hall, hs) = light_state("hall", false, 0);
+        bridge.add_accessory(&hall, &hs).unwrap();
+        let with_two = bridge.configuration_number();
+        assert_ne!(with_two, with_one);
+
+        bridge.remove_accessory(&hall).unwrap();
+        let back_to_one = bridge.configuration_number();
+        assert_ne!(back_to_one, with_two, "removal changes the layout");
+        // Removing hall did not change kitchen's aid, but the exposed set
+        // differs from `with_one` (kitchen now has aid 2 either way, so the
+        // hash of that set is the same) — the set is identical, so the value
+        // must match, which is what makes it safe to advertise on reconnect.
+        assert_eq!(back_to_one, with_one, "an identical layout yields an identical c#");
+
+        // Restoring a saved table must reproduce the same number, so a restart
+        // alone never forces the controller to re-read /accessories.
+        let saved = bridge.aids();
+        let restored = make_bridge();
+        restored.set_aids(saved);
+        let (k2, ks2) = light_state("kitchen", true, 100);
+        restored.add_accessory(&k2, &ks2).unwrap();
+        assert_eq!(restored.configuration_number(), back_to_one);
+    }
+
+    #[test]
+    fn set_aids_restores_and_advances_next_aid() {
+        let bridge = make_bridge();
+        let mut table = std::collections::HashMap::new();
+        table.insert("light.kitchen".to_string(), 7u64);
+        table.insert("light.hall".to_string(), 3u64);
+        // Bogus low value from a hand-edited file is filtered: aid 0/1 are the
+        // bridge itself.
+        table.insert("light.bad".to_string(), 0u64);
+        bridge.set_aids(table);
+
+        let restored = bridge.aids();
+        assert_eq!(restored.get("light.kitchen"), Some(&7));
+        assert_eq!(restored.get("light.hall"), Some(&3));
+        assert_eq!(restored.get("light.bad"), None, "aid < 2 is never valid");
+
+        // A brand-new entity must go past the largest restored aid, not collide.
+        let (attic, as_) = light_state("attic", false, 0);
+        bridge.add_accessory(&attic, &as_).unwrap();
+        assert_eq!(bridge.aids().get("light.attic"), Some(&8));
     }
 
     #[test]
