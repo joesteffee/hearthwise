@@ -194,8 +194,12 @@ impl HapBridge {
             }
             fnv1a_byte(&mut hash, b';');
         }
-        // 0 is invalid per HAP (means "configuration number is zero").
-        hash | 1
+        // HAP's `c#` is a small positive integer that controllers compare for
+        // equality — iOS is not documented to accept a full 32-bit value, and
+        // 0 is invalid. Fold into 1..=65534 so the advertised number is always
+        // a plausible HAP configuration number while still changing with the
+        // layout.
+        (hash % 65_534) + 1
     }
 
     /// Remove a registered accessory.

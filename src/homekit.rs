@@ -79,6 +79,13 @@ struct AidFile {
 /// Bumped only if the on-disk shape changes incompatibly.
 const AID_FILE_VERSION: u32 = 1;
 
+/// Minimum gap between mDNS re-advertisements triggered by late
+/// registrations. MQTT onboarding delivers dozens of entities within a second;
+/// retracting and re-registering the service for each one can leave it
+/// unregistered entirely (observed: 33 cycles, then Hearthwise missing from an
+/// active `_hap._tcp` browse).
+const ADVERTISE_DEBOUNCE: Duration = Duration::from_secs(20);
+
 /// Load the saved allocation table.
 ///
 /// Returns `Ok(None)` for "no table yet" — a first run, or an operator who
@@ -433,12 +440,38 @@ pub async fn start_homekit(
 
     let bridge = HapBridge::with_advertiser(record.clone(), advertiser_dyn.clone());
 
+    let aids_path: PathBuf = config.data_dir.join("homekit/aids.json");
+
+    // On a first run (no saved table) pre-allocate aids for every currently
+    // known entity in *sorted* order. Registering as MQTT happens to deliver
+    // them would number them by arrival, which is neither reproducible nor what
+    // an already-paired controller has cached — the previous positional scheme
+    // was exactly "sorted index + 2".
+    if !aids_path.exists() {
+        let seeded: std::collections::HashMap<String, u64> = {
+            let mut ids: Vec<String> = entities
+                .list()
+                .into_iter()
+                .filter(|e| config.homekit_exposes(&e.id))
+                .map(|e| e.id)
+                .collect();
+            ids.sort();
+            ids.into_iter()
+                .enumerate()
+                .map(|(index, id)| (id, index as u64 + 2))
+                .collect()
+        };
+        if !seeded.is_empty() {
+            info!("homekit: seeding {} accessory ids in sorted order", seeded.len());
+            bridge.set_aids(seeded);
+        }
+    }
+
     // Restore the persisted entity -> aid allocation *before* registering
     // anything, so every accessory keeps the aid the paired controller already
     // knows it by. Without this the aid is positional and any change to the
     // exposed set renumbers every later accessory; the controller then polls
     // aids that no longer exist, gets -70409, and shows "No Response".
-    let aids_path: PathBuf = config.data_dir.join("homekit/aids.json");
     match load_aids(&aids_path) {
         Ok(Some(aids)) => {
             let restored = aids.len();
@@ -530,6 +563,7 @@ pub async fn start_homekit(
     let mut changed_rx = state_tx.subscribe();
     tokio::spawn(async move {
         let mut registered_ids = registered_ids;
+        let mut last_advertise: Option<std::time::Instant> = None;
         loop {
             match changed_rx.recv().await {
                 Ok(change) => {
@@ -554,11 +588,24 @@ pub async fn start_homekit(
                             if let Err(e) = save_aids(&task_aids_path, &task_bridge.aids()) {
                                 warn!("homekit: could not persist aid table: {e}");
                             }
-                            let c_number = task_bridge.configuration_number();
-                            if let Err(e) = mdns.update_configuration_number(c_number).await {
-                                warn!("homekit: could not re-advertise c#={c_number}: {e}");
+                            // Rate-limited: MQTT delivers entities in bursts, and
+                            // an mDNS retract+register per entity both storms the
+                            // advertiser and can leave the service unregistered.
+                            // A short debounce coalesces a burst into one refresh.
+                            let should_advertise = match last_advertise {
+                                Some(at) if at.elapsed() < ADVERTISE_DEBOUNCE => false,
+                                _ => true,
+                            };
+                            if should_advertise {
+                                last_advertise = Some(std::time::Instant::now());
+                                let c_number = task_bridge.configuration_number();
+                                if let Err(e) = mdns.update_configuration_number(c_number).await {
+                                    warn!("homekit: could not re-advertise c#={c_number}: {e}");
+                                }
+                                info!("homekit: registered {:?} (c#={c_number})", entity.id);
+                            } else {
+                                debug!("homekit: registered {:?} (advertisement debounced)", entity.id);
                             }
-                            info!("homekit: registered {:?} (c#={c_number})", entity.id);
                         }
                         Err(_) => {
                             debug!("homekit: late-registration skipped for {}", entity.id);
