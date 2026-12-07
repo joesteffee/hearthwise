@@ -1091,7 +1091,24 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
             }
         });
     }
-    Response::json(207, json!({"characteristics": values}))
+    // 200 when every read succeeded; 207 only if any failed, and then EVERY
+    // entry must carry a status (success entries with `0`). Answering 207
+    // unconditionally — with no status on the successful entries — is a
+    // protocol violation the controller treats as a malformed response: it
+    // retries the read and then marks the accessory unresponsive.
+    let failed = values.iter().any(|entry| entry.get("status").is_some());
+    if failed {
+        for entry in &mut values {
+            if let Some(object) = entry.as_object_mut() {
+                if !object.contains_key("status") {
+                    object.insert("status".to_string(), json!(0));
+                }
+            }
+        }
+        Response::json(207, json!({"characteristics": values}))
+    } else {
+        Response::json(200, json!({"characteristics": values}))
+    }
 }
 
 /// `PUT /characteristics` carries either a subscription (`ev`) or an actual
@@ -1115,6 +1132,10 @@ fn characteristics_write_response(
 
     let accessories = indexed_accessories(bridge);
     let mut statuses: Vec<Value> = Vec::with_capacity(items.len());
+    // Subscription entries always carry a status, so any request that touches
+    // one is a Multi-Status. Only a request made purely of value writes can
+    // answer 204.
+    let mut saw_subscription = false;
 
     for item in items {
         let Some(aid) = item.get("aid").and_then(Value::as_u64) else {
@@ -1128,6 +1149,7 @@ fn characteristics_write_response(
 
         // Subscription requests carry `ev` and no `value`.
         if let Some(enabled) = item.get("ev").and_then(Value::as_bool) {
+            saw_subscription = true;
             if enabled {
                 subscriptions.insert((aid, iid));
             } else {
@@ -1206,7 +1228,19 @@ fn characteristics_write_response(
         }
     }
 
-    Response::json(207, json!({"characteristics": statuses}))
+    // Same rule as reads, mirrored: 207 carries a per-characteristic status and
+    // is required whenever any entry failed *or* the request contained a
+    // subscription (subscriptions always report a status). A request made
+    // only of successful value writes answers 204 with no body — answering 207
+    // there is what a controller reads as a partial failure.
+    let failed = statuses
+        .iter()
+        .any(|entry| entry.get("status").and_then(Value::as_u64).is_some_and(|code| code != 0));
+    if failed || saw_subscription {
+        Response::json(207, json!({"characteristics": statuses}))
+    } else {
+        Response::plain(204, Vec::new())
+    }
 }
 
 fn event_payload(
@@ -1424,6 +1458,39 @@ mod tests {
         .unwrap())
         .unwrap();
         assert_eq!(parsed["characteristics"][0]["value"], json!(env!("CARGO_PKG_VERSION")));
+    }
+
+    /// All-success reads must answer 200 with values only. A 207 whose
+    /// successful entries carry no `status` is a protocol violation: HAP
+    /// requires EVERY entry to have a status on a Multi-Status response. iOS
+    /// treats the malformed reply as a failed read, retries (the live log
+    /// showed 105 retries of `id=X.6` across 34 accessories), then renders the
+    /// accessory as "No Response".
+    #[test]
+    fn successful_reads_answer_200_not_malformed_207() {
+        let response = characteristics_response("/characteristics?id=1.6,2.2", &bridge());
+        assert_eq!(response.status, 200);
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(response.body).unwrap()).unwrap();
+        for entry in parsed["characteristics"].as_array().unwrap() {
+            assert!(entry.get("status").is_none(), "a 200 must not carry statuses: {entry}");
+            assert!(entry.get("value").is_some(), "a 200 entry must carry a value: {entry}");
+        }
+    }
+
+    /// A partial failure still uses 207, and then every entry — including the
+    /// ones that succeeded — must carry a status.
+    #[test]
+    fn partial_failure_answers_207_with_status_on_every_entry() {
+        let response = characteristics_response("/characteristics?id=1.6,2.9", &bridge());
+        assert_eq!(response.status, 207);
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(response.body).unwrap()).unwrap();
+        for entry in parsed["characteristics"].as_array().unwrap() {
+            assert!(entry.get("status").is_some(), "207 entries must all carry status: {entry}");
+        }
+        assert_eq!(parsed["characteristics"][0]["status"], json!(0));
+        assert_eq!(parsed["characteristics"][1]["status"], json!(-70409));
     }
 
     /// A genuinely unknown iid must still be refused, so this fix does not
@@ -2060,9 +2127,10 @@ mod tests {
         )
         .await;
 
-        assert_eq!(response.response.status, 207);
-        let body: Value = serde_json::from_slice(&response.response.body).unwrap();
-        assert_eq!(body["characteristics"][0]["status"], 0);
+        // A fully successful write answers 204 with no body. Answering 207 here
+        // is what a controller reads as a partial failure.
+        assert_eq!(response.response.status, 204);
+        assert!(response.response.body.is_empty());
 
         let recording = recorder.0.lock().unwrap();
         assert_eq!(recording.len(), 1);
