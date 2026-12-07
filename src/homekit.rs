@@ -25,7 +25,8 @@ use anyhow::{Context, Result};
 use homecore::entity::{EntityId, State};
 use homecore::event::Context as HomeCoreContext;
 use homecore_hap::{
-    start_server, CharacteristicWrite, CharacteristicWriteSink, HapAccessoryType, HapBridge,
+    start_server, CharacteristicWrite, CharacteristicWriteSink, EntityToAccessoryMapper,
+    HapAccessoryType, HapBridge,
     HapCharacteristic, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsSdAdvertiser,
     MdnsAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning, SetupCode,
 };
@@ -449,14 +450,22 @@ pub async fn start_homekit(
     // was exactly "sorted index + 2".
     if !aids_path.exists() {
         let seeded: std::collections::HashMap<String, u64> = {
-            let mut ids: Vec<String> = entities
-                .list()
+            // Only entities that actually become accessories count. Seeding
+            // every exposed id would leave gaps wherever a sensor is
+            // unmappable (W/kWh/hPa), so the numbering would drift from the
+            // accessories a controller can see.
+            let mut mappable: Vec<String> = Vec::new();
+            for e in entities.list() {
+                if !config.homekit_exposes(&e.id) { continue; }
+                let Ok(id) = EntityId::new(e.id.as_str()) else { continue; };
+                let state = state_for_entity(&e, &config.entities);
+                if EntityToAccessoryMapper::map(&id, &state).is_ok() {
+                    mappable.push(e.id);
+                }
+            }
+            mappable.sort();
+            mappable
                 .into_iter()
-                .filter(|e| config.homekit_exposes(&e.id))
-                .map(|e| e.id)
-                .collect();
-            ids.sort();
-            ids.into_iter()
                 .enumerate()
                 .map(|(index, id)| (id, index as u64 + 2))
                 .collect()
