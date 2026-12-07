@@ -51,7 +51,7 @@ impl MqttCommandPublisher {
 impl CommandPublisher for MqttCommandPublisher {
     fn publish_command(
         &self,
-        _entity_id: &str,
+        entity_id: &str,
         value: &str,
         topic_path: Option<&str>,
         attributes: &serde_json::Value,
@@ -71,6 +71,17 @@ impl CommandPublisher for MqttCommandPublisher {
                 (Some(rest), Some(base)) => format!("{base}{rest}"),
                 _ => cmd.to_string(),
             };
+            // A discovery command_topic that still ends in `/config` is the
+            // announcement topic itself, not a command endpoint — writing to
+            // it would clobber discovery metadata.
+            if topic.ends_with("/config") || topic == "config" {
+                warn!(
+                    entity_id,
+                    topic = %topic,
+                    "refusing to publish to a discovery config topic"
+                );
+                return;
+            }
             let payload = if is_on || is_off {
                 // Covers announce payload_open/payload_close instead of
                 // payload_on/payload_off (ratgdo: "open"/"close").
@@ -957,6 +968,10 @@ pub async fn run(
     // matched before the prefix filter.
     let mut state_topics: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    // Last accepted zwave `time` (epoch ms) per entity id. A stale retained
+    // message must not overwrite a fresher live value.
+    let mut last_seen_time: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
 
     loop {
         tokio::select! {
@@ -1044,6 +1059,28 @@ pub async fn run(
                             let mut entity = entity_from_topic(&parsed, &payload, &topic);
                             // Layer 1: explicit yaml overrides win.
                             apply_entity_overrides(&mut entity, &config.entity_overrides);
+                            // Staleness guard: zwave payloads carry `time`
+                            // (epoch ms). Drop an update whose `time` is
+                            // strictly older than the last one accepted, so a
+                            // late retained message cannot clobber fresh state.
+                            if let Some(ts) = serde_json::from_str::<Value>(&payload)
+                                .ok()
+                                .and_then(|v| v.get("time").and_then(|t| t.as_i64()))
+                            {
+                                if last_seen_time
+                                    .get(&entity.id)
+                                    .is_some_and(|prev| ts < *prev)
+                                {
+                                    debug!(
+                                        entity_id = %entity.id,
+                                        time = ts,
+                                        previous = last_seen_time[&entity.id],
+                                        "dropping stale zwave update (older than last accepted)"
+                                    );
+                                    continue;
+                                }
+                                last_seen_time.insert(entity.id.clone(), ts);
+                            }
                             // Meters publish several times a second; only a
                             // real transition of a non-numeric entity is worth
                             // an info line (numeric chatter stays at debug).
@@ -1113,14 +1150,13 @@ pub async fn run(
             }
         }
 
-        if last_resubscribe.elapsed() >= Duration::from_secs(30) {
-            for sub_topic in &sub_topics {
-                if let Err(e) = client.subscribe(sub_topic.clone(), QoS::AtMostOnce).await {
-                    debug!("re-subscribe to {sub_topic} failed: {e}");
-                }
-            }
-            last_resubscribe = std::time::Instant::now();
-        }
+        // NOTE: there is deliberately no periodic re-subscribe here. A fresh
+        // SUBSCRIBE re-delivers every retained message on the (stale)
+        // `homeassistant/` prefix, replaying a ~13k-topic backlog every 30 s and
+        // racing live `hearthwise/` state. A persistent clean_session(false)
+        // connection keeps its subscriptions; the eventloop error arm above is
+        // the only resubscribe trigger, and it only resets the timestamp for a
+        // genuinely broken connection.
     }
 }
 
@@ -1134,6 +1170,39 @@ pub fn command_publisher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_command_refuses_discovery_config_topic() {
+        // A command_topic that resolved to the discovery config announcement
+        // itself must never be written — that would clobber discovery metadata.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pub_ = MqttCommandPublisher::new(tx);
+        let attributes = serde_json::json!({
+            "command_topic": "~/config",
+            "config": { "~": "LeftGarage" },
+        });
+        pub_.publish_command("cover.leftgarage", "open", None, &attributes);
+        assert!(
+            rx.try_recv().is_err(),
+            "no command must be enqueued for a discovery config topic"
+        );
+    }
+
+    #[test]
+    fn publish_command_uses_command_topic_branch() {
+        // command_topic present -> discovery command branch wins over
+        // topic_path, honouring the cargo-style payload vocabulary.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pub_ = MqttCommandPublisher::new(tx);
+        let attributes = serde_json::json!({
+            "command_topic": "~/command/door",
+            "config": { "~": "LeftGarage", "payload_open": "OPEN", "payload_close": "CLOSE" },
+        });
+        pub_.publish_command("cover.leftgarage", "open", Some("ignored/topic"), &attributes);
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.topic, "LeftGarage/command/door");
+        assert_eq!(cmd.payload, "OPEN");
+    }
 
     #[test]
     fn parses_old_shape_topic() {

@@ -325,12 +325,18 @@ impl Entities {
         };
         entity.state = new_state;
         entity.updated_at = now_iso();
-        entity.attributes = serde_json::json!({
-            "value": numeric.unwrap_or_else(|| value.trim().parse().unwrap_or(0.0)),
-            "raw": value,
-        });
-        // Publish through the installed publisher (if any) — targetValue/set or
-        // a discovery command_topic.
+        // Merge the new value/raw into the existing attributes instead of
+        // replacing the whole object: command_topic/config/brightness/
+        // device_class/state_topic/... must survive a set() so the HAP mapper
+        // and the MQTT command router keep working.
+        if !entity.attributes.is_object() {
+            entity.attributes = serde_json::json!({});
+        }
+        entity.attributes["value"] =
+            serde_json::json!(numeric.unwrap_or_else(|| value.trim().parse().unwrap_or(0.0)));
+        entity.attributes["raw"] = serde_json::Value::String(value.to_string());
+        // Publish with the merged attributes FIRST, then persist, so the
+        // publisher never sees the pre-merge (attribute-destroying) view.
         if let Some(publisher) = self.publisher.lock().unwrap().clone() {
             let topic = entity.topic_path.clone();
             let attributes = entity.attributes.clone();
@@ -419,6 +425,31 @@ mod tests {
         e.upsert(entity);
         let got = e.set("light.stairs", "on").unwrap();
         assert_eq!(got.state, EntityState::On);
+    }
+
+    #[test]
+    fn set_merges_attributes_instead_of_replacing_them() {
+        let e = Entities::new();
+        let mut entity = Entity::new("cover.left_garage", "Left Garage", EntityPlatform::Mqtt);
+        entity.state = EntityState::Off;
+        entity.attributes = serde_json::json!({
+            "command_topic": "~/command/door",
+            "config": { "~": "LeftGarage", "payload_open": "OPEN", "payload_close": "CLOSE" },
+            "brightness": 42,
+            "device_class": "garage",
+        });
+        e.upsert(entity);
+
+        let got = e.set("cover.left_garage", "open").unwrap();
+
+        // value/raw are updated by set() ...
+        assert_eq!(got.attributes["raw"].as_str(), Some("open"));
+        assert_eq!(got.attributes["value"].as_f64(), Some(0.0));
+        // ... while the routing/metadata keys survive untouched.
+        assert_eq!(got.attributes["command_topic"].as_str(), Some("~/command/door"));
+        assert_eq!(got.attributes["config"]["~"].as_str(), Some("LeftGarage"));
+        assert_eq!(got.attributes["brightness"].as_u64(), Some(42));
+        assert_eq!(got.attributes["device_class"].as_str(), Some("garage"));
     }
 
     #[test]
