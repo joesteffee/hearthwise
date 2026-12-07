@@ -407,6 +407,7 @@ async fn serve_connection(
                 };
                 let close = request.connection_close;
                 let request_target = request.target.clone();
+                let request_method = request.method.clone();
                 let dispatched = dispatch_request(
                     request,
                     &mut session,
@@ -430,6 +431,15 @@ async fn serve_connection(
                     if tlv.as_ref().and_then(|t| t.byte(0x06)) == Some(6) {
                         tracing::info!(target = %request_target, "HAP pairing completed: controller added");
                     }
+                }
+                if !request_target.starts_with("/pair") {
+                    tracing::debug!(
+                        method = %request_method,
+                        target = %request_target,
+                        status = dispatched.response.status,
+                        body_len = dispatched.response.body.len(),
+                        "HAP response"
+                    );
                 }
                 write_response(
                     &mut stream,
@@ -1385,6 +1395,9 @@ async fn write_event(
         body.len()
     )
     .into_bytes();
+    // Nothing logged events before, so an empty `grep EVENT` looked like proof
+    // that push was broken when push was never instrumented.
+    tracing::debug!(body_len = body.len(), "HAP event push");
     message.extend_from_slice(&body);
     write_transport(stream, Some(records), &message).await
 }
