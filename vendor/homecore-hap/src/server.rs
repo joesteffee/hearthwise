@@ -1990,6 +1990,47 @@ mod tests {
     }
 
     #[test]
+    fn light_with_brightness_advertises_iid_9() {
+        // A dimmer must expose Brightness as a second characteristic (iid 9)
+        // alongside On (iid 8). If only iid 8 is advertised the controller
+        // renders the light as a plain switch — the "my dimmers show up as
+        // switches" report — and never sends a level.
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        let entity_id = homecore::entity::EntityId::parse("light.hall").unwrap();
+        bridge
+            .add_accessory(
+                &entity_id,
+                &homecore::entity::State::new(
+                    entity_id.clone(),
+                    "on",
+                    json!({"brightness": 60}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+
+        let body = accessories_json(&bridge);
+        let mut iids = Vec::new();
+        let mut types = Vec::new();
+        for accessory in body["accessories"].as_array().unwrap() {
+            for service in accessory["services"].as_array().unwrap() {
+                if service["primary"] == json!(true) {
+                    for characteristic in service["characteristics"].as_array().unwrap() {
+                        iids.push(characteristic["iid"].as_u64().unwrap());
+                        types.push(characteristic["type"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(iids, vec![8, 9], "On at 8, Brightness at 9, got {iids:?}");
+        assert_eq!(types, vec!["25".to_string(), "8".to_string()]);
+    }
+
+    #[test]
     fn garage_door_service_advertises_obstruction_detected() {
         // The accessory catalogue is what a controller validates. A garage door
         // without ObstructionDetected (0x24) is an invalid GarageDoorOpener

@@ -126,7 +126,25 @@ impl HapBridge {
             display_name: display_name_from_state(state),
         };
         inner.accessories.insert(entity_id.clone(), exposed);
-        tracing::debug!(entity = %entity_id, ?accessory_type, aid, "HAP accessory registered");
+        let kinds: Vec<String> = inner
+            .accessories
+            .get(entity_id)
+            .map(|accessory| {
+                accessory
+                    .mapping
+                    .characteristics
+                    .iter()
+                    .map(|(kind, _)| format!("{kind:?}"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tracing::debug!(
+            entity = %entity_id,
+            ?accessory_type,
+            aid,
+            characteristics = ?kinds,
+            "HAP accessory registered"
+        );
         Ok(())
     }
 

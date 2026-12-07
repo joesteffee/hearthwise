@@ -747,3 +747,57 @@ mod tests {
         assert!(sink.write(&write(HapCharacteristic::On, json!(true))).is_err());
     }
 }
+
+#[cfg(test)]
+mod hap_document_tests {
+    use super::*;
+    use homecore_hap::bridge::HapBridge;
+    use homecore_hap::mdns::HapServiceRecord;
+
+    /// A light whose registry attributes carry an integer `brightness` must
+    /// reach `/accessories` with TWO characteristics. If only `On` survives,
+    /// Apple Home renders the dimmer as a plain switch and never sends a level.
+    #[test]
+    fn a_dimmer_reaches_the_accessory_document_with_brightness() {
+        let entity = Entity {
+            id: "light.hall".into(),
+            display_name: "Hall".into(),
+            platform: crate::entities::EntityPlatform::Mqtt,
+            state: crate::entities::EntityState::On,
+            attributes: serde_json::json!({"brightness": 60, "device_class": "light"}),
+            device_id: None,
+            room: Some("Hall".into()),
+            unit: None,
+            updated_at: String::new(),
+            topic_path: None,
+        };
+        let overrides = std::collections::HashMap::new();
+        let state = state_for_entity(&entity, &overrides);
+        assert_eq!(
+            state.attributes.get("brightness").and_then(|v| v.as_u64()),
+            Some(60),
+            "brightness must survive state_for_entity"
+        );
+
+        let mapping = homecore_hap::mapping::EntityToAccessoryMapper::map(
+            &homecore::entity::EntityId::new("light.hall").unwrap(),
+            &state,
+        )
+        .unwrap();
+        let kinds: Vec<_> = mapping.characteristics.iter().map(|(k, _)| *k).collect();
+        assert!(
+            kinds.contains(&homecore_hap::accessory::HapCharacteristic::Brightness),
+            "dimmer mapped without Brightness: {kinds:?}"
+        );
+
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "Test",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        bridge
+            .add_accessory(&homecore::entity::EntityId::new("light.hall").unwrap(), &state)
+            .unwrap();
+        assert_eq!(bridge.len(), 1);
+    }
+}
