@@ -1990,6 +1990,52 @@ mod tests {
     }
 
     #[test]
+    fn garage_door_service_advertises_obstruction_detected() {
+        // The accessory catalogue is what a controller validates. A garage door
+        // without ObstructionDetected (0x24) is an invalid GarageDoorOpener
+        // (0x41) and is dropped outright — which is how the doors went missing
+        // from Apple Home while their reads returned 200.
+        let bridge = HapBridge::new(HapServiceRecord::bridge(
+            "RuView Sense",
+            51826,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        let entity_id = homecore::entity::EntityId::parse("cover.leftgarage").unwrap();
+        bridge
+            .add_accessory(
+                &entity_id,
+                &homecore::entity::State::new(
+                    entity_id.clone(),
+                    "closed",
+                    json!({}),
+                    Context::default(),
+                ),
+            )
+            .unwrap();
+
+        let body = accessories_json(&bridge);
+        let mut service_type = None;
+        let mut types = Vec::new();
+        for accessory in body["accessories"].as_array().unwrap() {
+            for service in accessory["services"].as_array().unwrap() {
+                if service["primary"] == json!(true) {
+                    service_type = service["type"].as_str().map(str::to_owned);
+                    for characteristic in service["characteristics"].as_array().unwrap() {
+                        types.push(characteristic["type"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(service_type.as_deref(), Some("41"), "GarageDoorOpener service");
+        assert!(types.contains(&"E".to_string()), "CurrentDoorState");
+        assert!(types.contains(&"32".to_string()), "TargetDoorState");
+        assert!(
+            types.contains(&"24".to_string()),
+            "ObstructionDetected is required on service 0x41, got {types:?}"
+        );
+    }
+
+    #[test]
     fn accessory_name_prefers_display_name_attribute_then_entity_id() {
         let bridge = HapBridge::new(HapServiceRecord::bridge(
             "RuView Sense",
