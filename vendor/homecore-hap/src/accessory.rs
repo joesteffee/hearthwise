@@ -81,6 +81,11 @@ pub enum HapCharacteristic {
     CurrentDoorState,
     /// `TargetDoorState` (uint8, HAP §9.30). Writable: 0=open, 1=closed.
     TargetDoorState,
+    /// `ObstructionDetected` (bool, HAP §9.30). REQUIRED on the
+    /// GarageDoorOpener service: a controller drops the whole accessory when
+    /// a mandatory characteristic is absent, which is why the garage doors
+    /// never appeared in Apple Home.
+    ObstructionDetected,
     /// `LockCurrentState` (uint8, HAP §9.56). Read-only.
     LockCurrentState,
     /// `LockTargetState` (uint8, HAP §9.56). Writable: 0=unsecured, 1=secured.

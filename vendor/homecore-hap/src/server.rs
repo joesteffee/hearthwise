@@ -1350,6 +1350,7 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::ContactSensorState => "6A",
         HapCharacteristic::CurrentDoorState => "E",
         HapCharacteristic::TargetDoorState => "32",
+        HapCharacteristic::ObstructionDetected => "24",
         HapCharacteristic::LockCurrentState => "1D",
         HapCharacteristic::LockTargetState => "1E",
         HapCharacteristic::SecuritySystemCurrentState => "66",

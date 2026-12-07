@@ -179,6 +179,18 @@ impl EntityToAccessoryMapper {
             "closing" => 3,
             _ => 1, // closed
         };
+        // `ObstructionDetected` is a REQUIRED characteristic of the
+        // GarageDoorOpener service (HAP §9.30, service 0x41). Omitting it made
+        // the controller discard the whole accessory, which is why the garage
+        // doors were simply absent from Apple Home while the covers answered
+        // correctly on the wire. The ratgdo obstruction binary sensor is a
+        // separate entity; absent a per-cover signal this reports "clear",
+        // matching the accessory's own availability.
+        let obstructions = state
+            .attributes
+            .get("obstruction_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(AccessoryMapping {
             accessory_type: HapAccessoryType::Door,
             characteristics: vec![
@@ -191,6 +203,10 @@ impl EntityToAccessoryMapper {
                     // without it the accessory is read-only and taps fail.
                     HapCharacteristic::TargetDoorState,
                     HapCharacteristicValue::UInt8(if door_state == 0 { 0 } else { 1 }),
+                ),
+                (
+                    HapCharacteristic::ObstructionDetected,
+                    HapCharacteristicValue::Bool(obstructions),
                 ),
             ],
         })
@@ -276,6 +292,43 @@ mod tests {
         assert!(mapping.characteristics.contains(&(
             HapCharacteristic::CurrentTemperature,
             HapCharacteristicValue::Float(21.5)
+        )));
+    }
+
+    #[test]
+    fn garage_door_carries_the_required_obstruction_characteristic() {
+        // HAP §9.30: ObstructionDetected (0x24) is REQUIRED on the
+        // GarageDoorOpener service (0x41). Omitting it made the controller drop
+        // the whole accessory, so the garage doors never appeared in Apple Home
+        // even though the covers answered correctly on the wire.
+        let (eid, s) = state("cover.leftgarage", "closed", serde_json::json!({}));
+        let mapping = EntityToAccessoryMapper::map(&eid, &s).unwrap();
+        assert_eq!(mapping.accessory_type, HapAccessoryType::Door);
+        let kinds: Vec<HapCharacteristic> =
+            mapping.characteristics.iter().map(|(k, _)| *k).collect();
+        assert!(kinds.contains(&HapCharacteristic::CurrentDoorState));
+        assert!(kinds.contains(&HapCharacteristic::TargetDoorState));
+        assert!(
+            kinds.contains(&HapCharacteristic::ObstructionDetected),
+            "GarageDoorOpener is invalid without ObstructionDetected"
+        );
+        assert!(mapping.characteristics.contains(&(
+            HapCharacteristic::ObstructionDetected,
+            HapCharacteristicValue::Bool(false)
+        )));
+    }
+
+    #[test]
+    fn obstruction_attribute_is_reported_when_present() {
+        let (eid, s) = state(
+            "cover.maingarage",
+            "open",
+            serde_json::json!({"obstruction_detected": true}),
+        );
+        let mapping = EntityToAccessoryMapper::map(&eid, &s).unwrap();
+        assert!(mapping.characteristics.contains(&(
+            HapCharacteristic::ObstructionDetected,
+            HapCharacteristicValue::Bool(true)
         )));
     }
 

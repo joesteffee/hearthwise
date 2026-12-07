@@ -176,20 +176,41 @@ impl HapBridge {
         // Hash the *exposed* set, not the whole allocation table: a controller
         // must re-read /accessories when an accessory appears or disappears,
         // and must not re-read merely because an unregistered id kept its aid.
-        let mut pairs: Vec<(String, u64)> = self
+        // The characteristic set is part of the layout too: adding a required
+        // characteristic (e.g. ObstructionDetected on a garage door) changes
+        // /accessories without adding or removing any accessory or aid. Hash
+        // it, or a controller would cache the old, invalid service definition
+        // and keep rejecting the accessory.
+        let mut pairs: Vec<(String, u64, String)> = self
             .running_accessories()
             .into_iter()
-            .map(|accessory| (accessory.entity_id.as_str().to_owned(), accessory.aid))
+            .map(|accessory| {
+                let chars: Vec<String> = accessory
+                    .mapping
+                    .characteristics
+                    .iter()
+                    .map(|(kind, _)| format!("{kind:?}"))
+                    .collect();
+                (
+                    accessory.entity_id.as_str().to_owned(),
+                    accessory.aid,
+                    chars.join(","),
+                )
+            })
             .collect();
         pairs.sort();
         let mut hash: u32 = 0x811c_9dc5;
         fnv1a_byte(&mut hash, 1);
-        for (entity_id, aid) in &pairs {
+        for (entity_id, aid, chars) in &pairs {
             for byte in entity_id.as_bytes() {
                 fnv1a_byte(&mut hash, *byte);
             }
             fnv1a_byte(&mut hash, b':');
             for byte in aid.to_string().as_bytes() {
+                fnv1a_byte(&mut hash, *byte);
+            }
+            fnv1a_byte(&mut hash, b':');
+            for byte in chars.as_bytes() {
                 fnv1a_byte(&mut hash, *byte);
             }
             fnv1a_byte(&mut hash, b';');
@@ -381,6 +402,33 @@ mod tests {
         let attic_aid = *bridge.aids().get("light.attic").unwrap();
         assert_ne!(attic_aid, kitchen_aid, "a removed aid must never be handed out again");
         assert!(attic_aid > kitchen_aid);
+    }
+
+    #[test]
+    fn configuration_number_covers_the_characteristic_set() {
+        // A controller caches /accessories against `c#`. Adding a required
+        // characteristic changes that document without adding or removing any
+        // accessory or aid, so `c#` must move or the controller keeps the old,
+        // invalid service definition and goes on rejecting the accessory.
+        let bridge = make_bridge();
+        let (door, _) = light_state("door", false, 0);
+        let _ = &door;
+        let before = bridge.configuration_number();
+
+        let cover = EntityId::parse("cover.leftgarage").unwrap();
+        let cover_state = State::new(
+            cover.clone(),
+            "closed",
+            serde_json::json!({}),
+            Context::default(),
+        );
+        bridge.add_accessory(&cover, &cover_state).unwrap();
+        let with_cover = bridge.configuration_number();
+        assert_ne!(before, with_cover);
+
+        // Re-applying the same mapping is idempotent.
+        bridge.update_accessory(&cover, &cover_state).unwrap();
+        assert_eq!(with_cover, bridge.configuration_number());
     }
 
     #[test]

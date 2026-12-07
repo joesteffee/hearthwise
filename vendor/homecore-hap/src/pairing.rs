@@ -368,8 +368,10 @@ impl PairingStore {
                 HapError::PairingStore(format!("generate SRP salt during re-key: {error}"))
             })?;
             state.setup.salt = salt;
-            state.setup.verifier = ClientG3072::<Sha512>::new()
-                .compute_verifier(SRP_USERNAME, setup_code.as_bytes(), &salt);
+            state.setup.verifier = pad_verifier(
+                ClientG3072::<Sha512>::new()
+                    .compute_verifier(SRP_USERNAME, setup_code.as_bytes(), &salt),
+            );
             Ok(())
         })
     }
@@ -521,8 +523,9 @@ fn new_state(setup_code: &SetupCode, device_id: Option<String>) -> Result<StoreS
         Some(device_id) => device_id,
         None => generate_device_id()?,
     };
-    let verifier =
-        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.bytes, &salt);
+    let verifier = pad_verifier(
+        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.bytes, &salt),
+    );
     let state = StoreState {
         accessory: StoredAccessory {
             device_id,
@@ -558,6 +561,23 @@ fn validate_device_id(device_id: &str) -> Result<(), HapError> {
         ));
     }
     Ok(())
+}
+
+/// Pad an SRP verifier to the full 3072-bit modulus width.
+///
+/// `compute_verifier` returns `g^x mod N` as a big-endian integer with its
+/// leading zero bytes stripped, so roughly one salt in every 256 yields 383
+/// (or fewer) bytes and `validate_state` rejects the store — a fresh install
+/// would simply refuse to provision that one time in 256. Padding is what the
+/// verifier means mathematically, and what Apple's ADK stores.
+fn pad_verifier(mut verifier: Vec<u8>) -> Vec<u8> {
+    if verifier.len() < 384 {
+        let mut padded = vec![0u8; 384 - verifier.len()];
+        padded.append(&mut verifier);
+        padded
+    } else {
+        verifier
+    }
 }
 
 fn validate_state(state: &StoreState) -> Result<(), HapError> {
@@ -826,10 +846,8 @@ mod tests {
 
         // Simulate the legacy store: verifier derived from the bare digits.
         let mut state = load_file(&path).unwrap();
-        state.setup.verifier = ClientG3072::<Sha512>::new().compute_verifier(
-            SRP_USERNAME,
-            &digits,
-            &state.setup.salt,
+        state.setup.verifier = pad_verifier(
+            ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &digits, &state.setup.salt),
         );
         persist_file(&path, &state, true).unwrap();
         let legacy = PairingStore::open(&path).unwrap();
