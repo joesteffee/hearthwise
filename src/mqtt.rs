@@ -961,7 +961,6 @@ pub async fn run(
         }
     }
 
-    let mut last_resubscribe = std::time::Instant::now();
     let mut relay_rx: Option<broadcast::Receiver<StateChange>> = Some(entities.subscribe());
     // Discovery `state_topic` -> entity id. These topics usually live OUTSIDE
     // the `homeassistant/` prefix (e.g. `LeftGarage/status/door`), so they are
@@ -1100,8 +1099,9 @@ pub async fn run(
                     }
                     Ok(_) => { /* other events ignored */ }
                     Err(e) => {
-                        warn!("mqtt eventloop error: {e}; resubscribing");
-                        last_resubscribe = std::time::Instant::now();
+                        // The eventloop reconnects and re-subscribes on its own
+                        // (clean_session(false) keeps the broker side alive).
+                        warn!("mqtt eventloop error: {e}; reconnecting");
                     }
                 }
             }
@@ -1150,13 +1150,13 @@ pub async fn run(
             }
         }
 
-        // NOTE: there is deliberately no periodic re-subscribe here. A fresh
-        // SUBSCRIBE re-delivers every retained message on the (stale)
-        // `homeassistant/` prefix, replaying a ~13k-topic backlog every 30 s and
-        // racing live `hearthwise/` state. A persistent clean_session(false)
-        // connection keeps its subscriptions; the eventloop error arm above is
-        // the only resubscribe trigger, and it only resets the timestamp for a
-        // genuinely broken connection.
+        // NOTE: there is deliberately no periodic or reconnect re-subscribe
+        // here. A fresh SUBSCRIBE re-delivers every retained message under the
+        // subscribe filter; with the old two-prefix setup that replayed a
+        // ~13k-topic `homeassistant/` backlog every 30 s and raced live
+        // `hearthwise/` state (visible Home-app flicker). `clean_session(false)`
+        // plus the fixed client id `hearthwise` makes the broker keep the
+        // subscriptions across reconnects, so nothing needs re-subscribing.
     }
 }
 
