@@ -1014,6 +1014,48 @@ fn indexed_accessories(bridge: &HapBridge) -> Vec<(u64, ExposedAccessory)> {
         .collect()
 }
 
+/// Name reported for accessory 1, the bridge itself.
+const BRIDGE_NAME: &str = "HOMECORE Bridge";
+
+/// Resolve one `aid.iid` to the value HAP says it has.
+///
+/// Two namespaces exist, and conflating them was showing every accessory as
+/// "No Response" in Apple Home:
+///
+/// * iids 2..=6 belong to the AccessoryInformation service (its own iid is 1):
+///   Name, Manufacturer, Model, SerialNumber, FirmwareRevision. Every
+///   accessory has these, including the bridge at aid 1.
+/// * iids 8.. belong to the primary service (iid 7), indexed from 0.
+///
+/// A controller reads AccessoryInformation — notably FirmwareRevision at iid 6
+/// — and treats an accessory whose identity characteristics fail as
+/// unresponsive, regardless of whether its actual controls answer correctly.
+fn resolve_characteristic_value(
+    aid: u64,
+    iid: u64,
+    name: &str,
+    accessories: &[(u64, ExposedAccessory)],
+) -> Option<Value> {
+    match iid {
+        2 => return Some(json!(name)),
+        3 => return Some(json!("HOMECORE")),
+        4 => return Some(json!("HOMECORE HAP Bridge")),
+        5 => return Some(json!(name)),
+        6 => return Some(json!(env!("CARGO_PKG_VERSION"))),
+        _ => {}
+    }
+    accessories
+        .iter()
+        .find(|(candidate, _)| *candidate == aid)
+        .and_then(|(_, accessory)| {
+            accessory
+                .mapping
+                .characteristics
+                .get(iid.saturating_sub(8) as usize)
+        })
+        .map(|(_, value)| characteristic_value(value))
+}
+
 fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
     let Some(query) = target.split_once('?').map(|(_, query)| query) else {
         return Response::plain(400, b"missing characteristic query".to_vec());
@@ -1030,19 +1072,23 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
         let Some((aid, iid)) = parse_aid_iid(id) else {
             return Response::plain(400, b"invalid aid.iid".to_vec());
         };
-        let value = accessories
+        let name = accessories
             .iter()
             .find(|(candidate, _)| *candidate == aid)
-            .and_then(|(_, accessory)| {
+            .map(|(_, accessory)| {
                 accessory
-                    .mapping
-                    .characteristics
-                    .get(iid.saturating_sub(8) as usize)
+                    .display_name
+                    .as_deref()
+                    .unwrap_or(accessory.entity_id.as_str())
             })
-            .map(|(_, value)| characteristic_value(value));
+            .unwrap_or(BRIDGE_NAME);
+        let value = resolve_characteristic_value(aid, iid, name, &accessories);
         values.push(match value {
             Some(value) => json!({"aid": aid, "iid": iid, "value": value}),
-            None => json!({"aid": aid, "iid": iid, "status": -70409}),
+            None => {
+                tracing::debug!(aid, iid, "HAP characteristic read for an unknown aid/iid");
+                json!({"aid": aid, "iid": iid, "status": -70409})
+            }
         });
     }
     Response::json(207, json!({"characteristics": values}))
@@ -1335,6 +1381,59 @@ mod tests {
     use homecore::entity::{EntityId, State};
     use homecore::event::Context;
     use x25519_dalek::{PublicKey, StaticSecret};
+
+    /// Every accessory has an AccessoryInformation service at iid 1 with
+    /// identity characteristics at iids 2..=6. Controllers read those (notably
+    /// FirmwareRevision at 6) and treat an accessory whose identity read fails
+    /// as unresponsive — for aid 1 that means the whole bridge, and therefore
+    /// every accessory hung off it, shows "No Response" in Apple Home.
+    #[test]
+    fn accessory_information_characteristics_are_readable() {
+        let bridge = bridge();
+        for aid in [1, 2] {
+            for (iid, expected) in [
+                (2, "name"),
+                (3, "manufacturer"),
+                (4, "model"),
+                (5, "serial"),
+                (6, "firmware"),
+            ] {
+                let body = characteristics_response(
+                    &format!("/characteristics?id={aid}.{iid}"),
+                    &bridge,
+                );
+                let body = String::from_utf8(body.body).unwrap();
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let first = &parsed["characteristics"][0];
+                assert!(
+                    first.get("status").is_none(),
+                    "aid {aid} iid {iid} ({expected}) must not answer a status, got {first}"
+                );
+                assert!(
+                    first.get("value").and_then(Value::as_str).is_some(),
+                    "aid {aid} iid {iid} ({expected}) must answer a string, got {first}"
+                );
+            }
+        }
+        // The bridge's firmware is the crate version, and its serial is its
+        // own name — the two values a controller uses to decide it is the same
+        // accessory it paired with.
+        let parsed: Value = serde_json::from_str(&String::from_utf8(
+            characteristics_response("/characteristics?id=1.6", &bridge).body,
+        )
+        .unwrap())
+        .unwrap();
+        assert_eq!(parsed["characteristics"][0]["value"], json!(env!("CARGO_PKG_VERSION")));
+    }
+
+    /// A genuinely unknown iid must still be refused, so this fix does not
+    /// paper over real mismatches.
+    #[test]
+    fn unknown_iid_still_reports_not_found() {
+        let body = characteristics_response("/characteristics?id=2.9", &bridge()).body;
+        let parsed: Value = serde_json::from_str(&String::from_utf8(body).unwrap()).unwrap();
+        assert_eq!(parsed["characteristics"][0]["status"], json!(-70409));
+    }
 
     /// The bug this pins: aids used to be assigned by position in the sorted
     /// exposed set, so registering an entity that sorted earlier shifted every
