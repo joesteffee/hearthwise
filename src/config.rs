@@ -68,13 +68,6 @@ pub struct HomekitConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct AlexaConfig {
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone)]
 pub struct McpConfig {
     pub enabled: bool,
     pub path: String,
@@ -110,7 +103,6 @@ pub struct Config {
     pub entities: HashMap<String, EntityOverride>,
     pub public_url: Option<String>,
     pub homekit: HomekitConfig,
-    pub alexa: AlexaConfig,
     pub mcp: McpConfig,
     pub automations: AutomationsConfig,
     pub history: HistoryConfig,
@@ -127,7 +119,6 @@ struct RawConfig {
     entities: Option<HashMap<String, EntityOverride>>,
     public_url: Option<String>,
     homekit: Option<RawHomekit>,
-    alexa: Option<RawAlexa>,
     mcp: Option<RawMcp>,
     automations: Option<RawAutomations>,
     history: Option<RawHistory>,
@@ -159,13 +150,6 @@ struct RawHomekit {
     host: Option<String>,
     port: Option<u16>,
     expose: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct RawAlexa {
-    enabled: Option<bool>,
-    host: Option<String>,
-    port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -412,11 +396,6 @@ impl Config {
                 port: homekit.port.unwrap_or(51826),
                 expose: homekit_expose,
             },
-            alexa: AlexaConfig {
-                enabled: raw.alexa.as_ref().and_then(|a| a.enabled).unwrap_or(false),
-                host: raw.alexa.as_ref().and_then(|a| a.host.clone()).unwrap_or_else(|| "0.0.0.0".to_string()),
-                port: raw.alexa.as_ref().and_then(|a| a.port).unwrap_or(3001),
-            },
             mcp: McpConfig {
                 enabled: raw.mcp.as_ref().and_then(|m| m.enabled).unwrap_or(false),
                 path: raw.mcp.as_ref().and_then(|m| m.path.clone()).unwrap_or_else(|| "/mcp".to_string()),
@@ -528,7 +507,6 @@ mod tests {
             entities: HashMap::new(),
             public_url: None,
             homekit: HomekitConfig { enabled: false, service_name: "t".to_string(), host: "0.0.0.0".to_string(), port: 51826, expose: vec!["switch.*".to_string()] },
-            alexa: AlexaConfig { enabled: false, host: "0.0.0.0".to_string(), port: 3001 },
             mcp: McpConfig { enabled: false, path: "/mcp".to_string() },
             automations: AutomationsConfig { enabled: false, file: PathBuf::from("automations.yaml"), auto_migrate: false },
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
@@ -576,6 +554,38 @@ mod tests {
         assert_eq!(entities["switch.garage_laundry_37"].room.as_deref(), Some("Laundry"));
         assert_eq!(entities["light.kitchen"].name.as_deref(), Some("Kitchen Light"));
         assert_eq!(entities["light.kitchen"].room, None);
+    }
+
+    #[test]
+    fn legacy_alexa_block_still_parses() {
+        // The Alexa skill module was removed, but RawConfig does not use
+        // deny_unknown_fields, so an old config file containing an `alexa:`
+        // block (the NAS config has one) must still parse: the block is
+        // ignored and the rest of the config resolves normally.
+        let yaml = "
+listen_addr: 0.0.0.0:3000
+data_dir: /tmp/hearthwise-legacy-alexa-test
+mqtt:
+  broker: broker.local:1883
+public_url: https://example.invalid
+homekit:
+  enabled: false
+alexa:
+  enabled: true
+  host: 0.0.0.0
+  port: 3001
+mcp:
+  enabled: false
+";
+        let raw: RawConfig = serde_yml::from_str(yaml).expect("config with a legacy alexa: block must parse");
+        // The alexa block is simply dropped: no field reads it, and the other
+        // keys still resolve.
+        assert_eq!(raw.listen_addr.as_deref(), Some("0.0.0.0:3000"));
+        assert_eq!(raw.data_dir.as_deref(), Some("/tmp/hearthwise-legacy-alexa-test"));
+        assert_eq!(raw.mqtt.as_ref().and_then(|m| m.broker.as_deref()), Some("broker.local:1883"));
+        assert_eq!(raw.public_url.as_deref(), Some("https://example.invalid"));
+        assert_eq!(raw.homekit.as_ref().and_then(|h| h.enabled), Some(false));
+        assert_eq!(raw.mcp.as_ref().and_then(|m| m.enabled), Some(false));
     }
 
     #[test]

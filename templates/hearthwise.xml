@@ -11,7 +11,7 @@
   <Support/>
   <Project>https://github.com/joesteffee/hearthwise</Project>
   <ReadMe>https://raw.githubusercontent.com/joesteffee/hearthwise/main/README.md</ReadMe>
-  <Overview>Hearthwise is an API-first home automation hub: z-wave devices via MQTT (zwavejs2mqtt), Apple HomeKit exposure, an Alexa Smart Home endpoint, a full MCP server for AI agents, SQLite state history, and YAML automations with a Home Assistant migration report. Every endpoint except /health requires a bearer token. Requires an MQTT broker reachable from the container (e.g. Eclipse Mosquitto with zwavejs2mqtt).</Overview>
+  <Overview>Hearthwise is an API-first home automation hub: z-wave devices via MQTT (zwavejs2mqtt), Apple HomeKit exposure, a full MCP server for AI agents, SQLite state history, and YAML automations with a Home Assistant migration report. Every endpoint except /health requires a bearer token. Requires an MQTT broker reachable from the container (e.g. Eclipse Mosquitto with zwavejs2mqtt).</Overview>
   <Category>HomeAutomation:</Category>
   <WebUI>http://[IP]:[PORT:3000]/health</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/joesteffee/hearthwise/main/templates/hearthwise.xml</TemplateURL>
@@ -22,12 +22,12 @@
   <DonateText/>
   <DonateLink/>
   <Requires>An MQTT broker (e.g. Eclipse Mosquitto with zwavejs2mqtt) reachable from this container, and a hearthwise.yaml config file mounted read-only at /etc/hearthwise/hearthwise.yaml (see the repository README for an example).</Requires>
-  <Changes>2026-12-04 Initial release: entity registry over zwavejs2mqtt MQTT, HomeKit accessory exposure, Alexa Smart Home endpoint, MCP server, REST API with bearer-token auth, SQLite history, YAML automations, Home Assistant migration report.</Changes>
+  <Changes>2026-12-04 Initial release: entity registry over zwavejs2mqtt MQTT, HomeKit accessory exposure, MCP server, REST API with bearer-token auth, SQLite history, YAML automations, Home Assistant migration report.</Changes>
   <Date>2026-12-04</Date>
   <MinVer>6.10</MinVer>
   <License>MIT</License>
-  <ExtraSearchTerms>home automation mqtt zwave homekit alexa mcp smart home api</ExtraSearchTerms>
-  <Config Name="WebUI" Target="3000" Default="3000" Mode="tcp" Description="HTTP API port: /health, /v1/* REST, /mcp (agents) and the Alexa Smart Home endpoint." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <ExtraSearchTerms>home automation mqtt zwave homekit mcp smart home api</ExtraSearchTerms>
+  <Config Name="WebUI" Target="3000" Default="3000" Mode="tcp" Description="HTTP API port: /health, /v1/* REST and /mcp (agents)." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
   <Config Name="HomeKit" Target="51826" Default="51826" Mode="tcp" Description="HomeKit accessory port. Must match homekit.port in hearthwise.yaml." Type="Port" Display="always" Required="false" Mask="false">51826</Config>
   <Config Name="Traefik LB" Target="traefik.http.services.hearthwise.loadbalancer.server.port" Default="" Mode="" Description="Traefik service port label — required when Traefik routes by container name (*.int.somewhat.me style setups)." Type="Label" Display="always" Required="false" Mask="false">3000</Config>
   <Config Name="Appdata" Target="/data" Default="/mnt/cache/appdata/hearthwise" Mode="rw" Description="Writable data directory: SQLite history DB and automations.yaml." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/hearthwise</Config>

@@ -334,3 +334,109 @@ fn homekit_setup_verifier_uses_the_dashed_hap_setup_code() {
 
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+// ---------------------------------------------------------------------------
+// Router tests: legacy /alexa/* paths are gone (404), auth matrix preserved
+// ---------------------------------------------------------------------------
+
+fn build_api_state(dir: &Path) -> Arc<hearthwise::api::AppState> {
+    use secrecy::SecretString;
+    let entities = Arc::new(hearthwise::entities::Entities::new());
+    let db = Arc::new(Mutex::new(hearthwise::db::Db::open(&dir.join("test.db")).expect("open test db")));
+    let automations = Arc::new(hearthwise::automations::Automations::new(
+        entities.clone(),
+        Some(db.clone()),
+        None,
+    ));
+    let config = Arc::new(hearthwise::config::Config {
+        listen_addr: "127.0.0.1:0".to_string(),
+        data_dir: dir.to_path_buf(),
+        api_tokens: hearthwise::config::ApiTokens {
+            local: Some(SecretString::from("local-token".to_string())),
+            agents: Some(SecretString::from("agents-token".to_string())),
+        },
+        mqtt: hearthwise::config::MqttConfig {
+            broker: "localhost:1883".to_string(),
+            username: None,
+            password: None,
+            prefix: "homeassistant".to_string(),
+            prefixes: vec!["homeassistant".to_string()],
+            entity_overrides: std::collections::HashMap::new(),
+            relay_to_broker: true,
+        },
+        entities: std::collections::HashMap::new(),
+        public_url: None,
+        homekit: hearthwise::config::HomekitConfig {
+            enabled: false,
+            service_name: "t".to_string(),
+            host: "0.0.0.0".to_string(),
+            port: 51826,
+            expose: vec![],
+        },
+        mcp: hearthwise::config::McpConfig { enabled: true, path: "/mcp".to_string() },
+        automations: hearthwise::config::AutomationsConfig {
+            enabled: false,
+            file: PathBuf::from("automations.yaml"),
+            auto_migrate: false,
+        },
+        history: hearthwise::config::HistoryConfig { raw_days: 13, rollup_days: 1825 },
+        modules: hearthwise::config::ModulesConfig::default(),
+    });
+    Arc::new(hearthwise::api::AppState {
+        entities,
+        config,
+        db,
+        automations,
+        started_at: std::time::Instant::now(),
+        homekit_status: Arc::new(|| "disabled".to_string()),
+    })
+}
+
+async fn send(app: axum::Router, method: &str, uri: &str, token: Option<&str>) -> u16 {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    let req = builder.body(Body::empty()).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    resp.status().as_u16()
+}
+
+#[tokio::test]
+async fn legacy_alexa_paths_return_404() {
+    // The Alexa Smart Home skill module was removed; the old endpoints must
+    // 404 for every method (not 405, not 200) via the catch-all fallback.
+    let dir = unique_temp_dir("alexa404");
+    let app = hearthwise::api::router(build_api_state(&dir), None);
+    for path in ["/alexa/discovery", "/alexa/execute", "/alexa/report"] {
+        assert_eq!(send(app.clone(), "POST", path, None).await, 404, "POST {path} must be 404");
+        assert_eq!(send(app.clone(), "GET", path, None).await, 404, "GET {path} must be 404");
+    }
+    // Unknown non-alexa paths still 404 as well.
+    assert_eq!(send(app, "GET", "/nope", None).await, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auth_matrix_preserved() {
+    let dir = unique_temp_dir("authmatrix");
+    let state = build_api_state(&dir);
+    let mcp = Some(hearthwise::mcp::router(state.clone()));
+    let app = hearthwise::api::router(state, mcp);
+
+    // /health is public.
+    assert_eq!(send(app.clone(), "GET", "/health", None).await, 200);
+    // /v1/* needs a token; either the local or the agents token works.
+    assert_eq!(send(app.clone(), "GET", "/v1/entities", None).await, 401);
+    assert_eq!(send(app.clone(), "GET", "/v1/entities", Some("local-token")).await, 200);
+    assert_eq!(send(app.clone(), "GET", "/v1/entities", Some("agents-token")).await, 200);
+    assert_eq!(send(app.clone(), "GET", "/v1/entities", Some("wrong-token")).await, 401);
+    // /mcp is agents-only: a local token must not unlock it.
+    assert_eq!(send(app.clone(), "POST", "/mcp", Some("local-token")).await, 401);
+    assert_eq!(send(app.clone(), "POST", "/mcp", None).await, 401);
+    assert_ne!(send(app, "POST", "/mcp", Some("agents-token")).await, 401);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

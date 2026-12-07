@@ -5,7 +5,6 @@
 
 pub mod api;
 pub mod automations;
-pub mod alexa;
 pub mod config;
 pub mod db;
 pub mod entities;

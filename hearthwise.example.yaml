@@ -2,7 +2,7 @@
 # All values shown are examples; copy to hearthwise.yaml and adjust.
 # Secrets: never embed values here. Use vault://<item-id> refs — resolved at startup.
 
-# Listen address for the HTTP API (and Alexa/MCP endpoints).
+# Listen address for the HTTP API (and MCP endpoints).
 listen_addr: 0.0.0.0:3000
 
 # Directory for the SQLite history database. Mount a persistent volume at /data.
@@ -67,11 +67,6 @@ homekit:
     - "binary_sensor.*"
     - "lock.*"
 
-# Alexa custom skill (HTTP endpoint; no credentials here — skill config lives in the Alexa portal)
-alexa:
-  enabled: true
-  host: 0.0.0.0
-  port: 3001
 
 # MCP server (streamable HTTP), same listen addr as the API.
 mcp:

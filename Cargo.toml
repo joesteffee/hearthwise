@@ -2,7 +2,7 @@
 name = "hearthwise"
 version = "0.1.0"
 edition = "2021"
-description = "Rust home-automation controller for the Hearthwise house network (z-wave via zwavejs2mqtt, HomeKit + Alexa + MCP)"
+description = "Rust home-automation controller for the Hearthwise house network (z-wave via zwavejs2mqtt, HomeKit + MCP)"
 license = "MIT"
 
 [dependencies]
@@ -37,3 +37,6 @@ codegen-units = 1
 
 [patch.crates-io]
 homecore-hap = { path = "vendor/homecore-hap" }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

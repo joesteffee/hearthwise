@@ -2,7 +2,7 @@
 
 A home-automation controller for the house network. It subscribes to MQTT state from the
 existing Home Assistant / zwavejs2mqtt side, keeps a local SQLite history, drives entities
-back over MQTT, and exposes an HTTP API + Alexa/HomeKit/MCP surfaces so other tools can watch
+back over MQTT, and exposes an HTTP API + HomeKit/MCP surfaces so other tools can watch
 and control the same entities.
 
 ## What it does
@@ -35,9 +35,6 @@ and control the same entities.
   motion → MotionSensor, occupancy → OccupancySensor); `sensor` (temperature → TemperatureSensor,
   humidity → HumiditySensor); `cover` → Door; `lock` → Lock. Unmappable entities are skipped at
   registration (logged at debug level). **See the honest HomeKit status below.**
-- **Alexa**: POST-only Smart Home skill endpoints (`/alexa/discovery`, `/alexa/execute`,
-  `/alexa/report`). Responses use the Alexa directive envelope
-  `{"event":{"header":{...},"payload":{...}}}`.
 - **MCP** (rmcp 3.12 streamable-HTTP): `list_entities`, `get_entity`, `set_entity`,
   `list_history`, `list_automations`, `run_automation`, `system_status`. Agent-token auth only.
 - **Modules**: `power`, `solar`, `envoy` — each registers its known entities and computes a
@@ -55,7 +52,7 @@ cargo run -- serve
 
 `serve` starts everything (default config path `hearthwise.yaml`):
 
-- `hearthwise serve` — load config, open DB, subscribe MQTT, start API + HomeKit + Alexa + MCP,
+- `hearthwise serve` — load config, open DB, subscribe MQTT, start API + HomeKit + MCP,
   install graceful-shutdown handlers (SIGINT/SIGTERM) and exit cleanly.
 - `hearthwise migrate --from <file> [--out <dir>]` — run the HA migration; prints the report.
 
@@ -106,9 +103,8 @@ See `hearthwise.example.yaml` for every field. Highlights:
 | `api_tokens.local` / `.agents` | bearer tokens; `local` for dev/LAN, `agents` for MCP/agent consumers |
 | `mqtt.broker` | broker host:port (required) |
 | `mqtt.relay_to_broker` | re-publish state back to the broker for HA compat |
-| `public_url` | base URL used for Alexa webhooks |
+| `public_url` | base URL used for outbound notify webhooks |
 | `homekit.enabled` / `.host` / `.port` / `.expose` | HomeKit toggle + bind + expose globs (default `switch.*`, `light.*`, `cover.*`, `sensor.*`, `binary_sensor.*`, `lock.*`; `all` or explicit lists also work) |
-| `alexa.enabled` / `.host` / `.port` | Alexa skill endpoint toggle |
 | `mcp.enabled` / `.path` | MCP streamable-HTTP server |
 | `automations.enabled` / `.file` / `.auto_migrate` | automations toggle + YAML path |
 | `history.raw_days` / `.rollup_days` | retention hints |
@@ -138,14 +134,6 @@ Constant-time comparison; does not reveal which kind matched. `/health` is open.
 | `GET /v1/history/{id}?from=&to=&granularity=raw\|hour\|day` | series of `{ts,value}` |
 | `GET /v1/metrics?metric=power_w&from=&to=` | rolled-up metric rows |
 | `GET /v1/health` | full status JSON |
-
-Alexa (POST only; GET/OPTIONS → 405):
-
-| route | description |
-|---|---|
-| `POST /alexa/discovery` | advertise entities exposed via `homekit.expose` |
-| `POST /alexa/execute` | parse TurnOn/TurnOff/Toggle directive → `Entities::Set` |
-| `POST /alexa/report` | return current state for the device |
 
 MCP (agent-token auth only; enabled via `mcp.enabled` + `mcp.path`, default `/mcp`):
 `list_entities`, `get_entity`, `set_entity`, `list_history`, `list_automations`, `run_automation`,
@@ -188,16 +176,17 @@ ContactSensor, motion → MotionSensor, occupancy → OccupancySensor), `sensor`
 TemperatureSensor, % humidity → HumiditySensor), `cover` → Door (open/closed), `lock` → Lock
 (locked/unlocked). Other sensors (watts/kWh/hPa/l/m) and alarm/notification channels have no
 HomeKit mapping in `homecore-hap` 0.1.0-alpha.0 and are skipped at registration (logged at
-debug level), while the registry keeps them for the API/Alexa/MCP surfaces. Pairing crypto is
+debug level), while the registry keeps them for the API/MCP surfaces. Pairing crypto is
 delegated to the crate; do not treat this as an Apple-Home-certified server.
 
 ## Alexa status — honest
 
-The Alexa endpoints respond with the documented directive-envelope shape and route
-`TurnOn`/`TurnOff`/`Toggle` through `Entities::Set` (which re-publishes on MQTT). They are
-**not** a certified Smart Home skill — there is no skill-endpoint signature verification, no
-token exchange, and no real Echo/Alexa compatibility guarantee. Discovery advertises only the
-entities that pass `homekit.expose`. Reports reflect the registry, not a live device.
+The legacy Alexa Smart Home skill endpoints (`/alexa/discovery`, `/alexa/execute`,
+`/alexa/report`) have been **removed**. Alexa exposure now comes from a Matter bridge
+(hub-based, via the `rs-matter` stack) that is **in progress** — it does not work yet, and
+no timeline or compatibility guarantee is claimed. Until it ships, Hearthwise offers no
+Alexa surface; requests to the old `/alexa/*` paths return 404. Old configs containing an
+`alexa:` block still parse — the block is ignored.
 
 ## Limitations
 

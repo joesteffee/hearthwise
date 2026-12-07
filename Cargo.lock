@@ -941,6 +941,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-stream",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

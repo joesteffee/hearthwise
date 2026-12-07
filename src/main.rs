@@ -1,12 +1,11 @@
 //! Hearthwise — Rust home-automation controller.
 //!
 //! Subcommands:
-//!   serve   — run the daemon (API + homekit + alexa + mcp + MQTT + scheduler)
+//!   serve   — run the daemon (API + homekit + mcp + MQTT + scheduler)
 //!   migrate — convert a Home Assistant automations.yaml into a hearthwise one
 
 use hearthwise::api;
 use hearthwise::automations;
-use hearthwise::alexa;
 use hearthwise::config;
 use hearthwise::db;
 use hearthwise::entities;

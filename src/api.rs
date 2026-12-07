@@ -1,4 +1,4 @@
-//! axum HTTP API: /health (open), /v1/* (Bearer-authenticated), /alexa/*.
+//! axum HTTP API: /health (open), /v1/* (Bearer-authenticated).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, Method, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -340,12 +340,9 @@ pub fn router(
         .route("/health", get(full_health))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
-    let alexa = crate::alexa::router();
-
     let mut app: Router<Arc<AppState>> = Router::new()
         .route("/health", get(health_handler))
         .nest("/v1", v1)
-        .merge(alexa)
         // Server-rendered web UI (/, /energy, /automations, /login, /static/*).
         .merge(crate::web::router(state.clone()));
 
@@ -358,11 +355,8 @@ pub fn router(
 
     let app = app.with_state(state.clone());
 
-    // 405 for GET/OPTIONS on alexa routes: fall back to a catch-all.
-    let app = app.fallback(|req: Request<axum::body::Body>| async move {
-        if req.uri().path().starts_with("/alexa/") {
-            return (StatusCode::METHOD_NOT_ALLOWED, Json(json!({"error":"method not allowed"}))).into_response();
-        }
+    // Catch-all: any path/route not matched above is a 404.
+    let app = app.fallback(|_req: Request<axum::body::Body>| async move {
         (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response()
     });
     app

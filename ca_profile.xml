@@ -10,8 +10,6 @@ It speaks your existing devices:
 - **Apple HomeKit** — exposes selectable devices (switches, lights, contacts,
   motion/occupancy sensors, temperature/humidity, covers, locks) to Apple
   Home over LAN.
-- **Alexa Smart Home** — skill endpoint for discovery, state reports and
-  announcements.
 - **MCP server** — full-featured Model Context Protocol endpoint so AI agents
   can query and control your home.
 
