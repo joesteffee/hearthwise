@@ -80,11 +80,16 @@ struct AidFile {
 /// Bumped only if the on-disk shape changes incompatibly.
 const AID_FILE_VERSION: u32 = 1;
 
-/// Minimum gap between mDNS re-advertisements triggered by late
-/// registrations. MQTT onboarding delivers dozens of entities within a second;
-/// retracting and re-registering the service for each one can leave it
-/// unregistered entirely (observed: 33 cycles, then Hearthwise missing from an
-/// active `_hap._tcp` browse).
+/// Quiet period before a layout change is announced on mDNS, measured from the
+/// LAST change rather than the first (trailing edge).
+///
+/// Two failures shaped this. One re-registration per entity let the advertiser
+/// storm itself — observed 33 cycles followed by Hearthwise missing from an
+/// active `_hap._tcp` browse entirely. And a *leading*-edge debounce silently
+/// DROPPED the announcements in between: during a 32-accessory boot only the
+/// first `c#` reached mDNS, so a controller re-reading /accessories mid-burst
+/// could cache a partial table and show accessories as missing until the next
+/// restart published the final number.
 const ADVERTISE_DEBOUNCE: Duration = Duration::from_secs(20);
 
 /// Load the saved allocation table.
@@ -572,15 +577,43 @@ pub async fn start_homekit(
     let mut changed_rx = state_tx.subscribe();
     tokio::spawn(async move {
         let mut registered_ids = registered_ids;
-        let mut last_advertise: Option<std::time::Instant> = None;
         // `c#` value most recently published. `update_accessory` can change an
         // accessory's characteristic set (a light gains Brightness the moment
         // its level arrives), which changes /accessories without adding or
         // removing anything — so a mirror must trigger a re-advertise too, not
         // just a late registration.
         let mut advertised_number = task_bridge.configuration_number();
+        // Trailing-edge flush deadline. The old code used a leading-edge
+        // debounce that *dropped* announcements: during a burst of 32
+        // registrations only the first `c#` ever reached mDNS, so a controller
+        // that re-read /accessories mid-burst could come up with a partial
+        // table and show accessories missing until the next restart published
+        // the final value. Now the first change announces immediately and a
+        // timer flushes the final value once the burst settles.
+        let mut pending_advertise: Option<tokio::time::Instant> = None;
+        macro_rules! flush_layout {
+            () => {{
+                let number = task_bridge.configuration_number();
+                if number != advertised_number {
+                    advertised_number = number;
+                    if let Err(e) = mdns.update_configuration_number(number).await {
+                        warn!("homekit: could not re-advertise c#={number}: {e}");
+                    }
+                    info!("homekit: layout published (c#={number})");
+                }
+            }};
+        }
         loop {
-            match changed_rx.recv().await {
+            let deadline = pending_advertise.unwrap_or_else(|| {
+                tokio::time::Instant::now() + Duration::from_secs(86_400)
+            });
+            tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if pending_advertise.is_some() => {
+                pending_advertise = None;
+                flush_layout!();
+            }
+            event = changed_rx.recv() => {
+            match event {
                 Ok(change) => {
                     let Some(entity) = task_entities.get(&change.entity_id) else { continue; };
                     if !task_config.homekit_exposes(&entity.id) { continue; }
@@ -597,27 +630,11 @@ pub async fn start_homekit(
                         // only On; it now also has Brightness). Publish the new
                         // `c#` or the controller keeps the old, dimmer-less
                         // service definition and renders the light as a switch.
-                        let mirrored_number = task_bridge.configuration_number();
-                        if mirrored_number != advertised_number {
-                            advertised_number = mirrored_number;
-                            let should_advertise = match last_advertise {
-                                Some(at) if at.elapsed() < ADVERTISE_DEBOUNCE => false,
-                                _ => true,
-                            };
-                            if should_advertise {
-                                last_advertise = Some(std::time::Instant::now());
-                                if let Err(e) =
-                                    mdns.update_configuration_number(mirrored_number).await
-                                {
-                                    warn!(
-                                        "homekit: could not re-advertise after update c#={mirrored_number}: {e}"
-                                    );
-                                }
-                                info!(
-                                    "homekit: accessory layout changed for {:?} (c#={mirrored_number})",
-                                    entity.id
-                                );
-                            }
+                        if task_bridge.configuration_number() != advertised_number {
+                            // Same trailing-edge rule: the flush publishes the
+                            // settled layout, not the intermediate one.
+                            pending_advertise =
+                                Some(tokio::time::Instant::now() + ADVERTISE_DEBOUNCE);
                         }
                         continue;
                     }
@@ -631,25 +648,16 @@ pub async fn start_homekit(
                             if let Err(e) = save_aids(&task_aids_path, &task_bridge.aids()) {
                                 warn!("homekit: could not persist aid table: {e}");
                             }
-                            // Rate-limited: MQTT delivers entities in bursts, and
-                            // an mDNS retract+register per entity both storms the
-                            // advertiser and can leave the service unregistered.
-                            // A short debounce coalesces a burst into one refresh.
-                            let should_advertise = match last_advertise {
-                                Some(at) if at.elapsed() < ADVERTISE_DEBOUNCE => false,
-                                _ => true,
-                            };
-                            if should_advertise {
-                                last_advertise = Some(std::time::Instant::now());
-                                let c_number = task_bridge.configuration_number();
-                                advertised_number = c_number;
-                                if let Err(e) = mdns.update_configuration_number(c_number).await {
-                                    warn!("homekit: could not re-advertise c#={c_number}: {e}");
-                                }
-                                info!("homekit: registered {:?} (c#={c_number})", entity.id);
-                            } else {
-                                debug!("homekit: registered {:?} (advertisement debounced)", entity.id);
-                            }
+                            // MQTT delivers entities in bursts, and one
+                            // mDNS re-register per entity both storms the
+                            // advertiser and can leave the service
+                            // unregistered. Announce once the burst goes quiet:
+                            // arming on every registration pushes the deadline
+                            // out, so a 32-accessory boot publishes a single
+                            // final `c#` instead of a partial one mid-burst.
+                            debug!("homekit: registered {:?} (announcement pending)", entity.id);
+                            pending_advertise =
+                                Some(tokio::time::Instant::now() + ADVERTISE_DEBOUNCE);
                         }
                         Err(_) => {
                             debug!("homekit: late-registration skipped for {}", entity.id);
@@ -663,6 +671,8 @@ pub async fn start_homekit(
                     info!("homekit: state-change subscriber ended");
                     break;
                 }
+            }
+            }
             }
         }
     });
