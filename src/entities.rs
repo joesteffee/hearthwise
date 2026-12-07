@@ -318,9 +318,21 @@ impl Entities {
         let mut entity = self.get(id).ok_or(EntityError::UnknownEntity(id.to_string()))?;
         let old_state = entity.state;
         let numeric = value.trim().parse::<f64>().ok();
+        let is_light = id.starts_with("light.");
         let new_state = match value.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "open" | "unlock" => EntityState::On,
             "off" | "0" | "false" | "closed" | "lock" => EntityState::Off,
+            // A numeric command on a light is a brightness level, not an
+            // unknown state: HAP writes Brightness (0-100) on its own, and
+            // without this the entity went `Unknown`, so the mapper emitted
+            // On=false and the light showed as off at whatever percentage.
+            _ if is_light && numeric.is_some() => {
+                if numeric.unwrap_or(0.0) > 0.0 { EntityState::On } else { EntityState::Off }
+            }
+            // Covers/climate take numeric writes too (position, setpoint).
+            // Those carry no on/off meaning, so the state must be left alone
+            // rather than being reset to Unknown.
+            _ if numeric.is_some() => entity.state,
             _ => EntityState::Unknown,
         };
         entity.state = new_state;
@@ -335,6 +347,16 @@ impl Entities {
         entity.attributes["value"] =
             serde_json::json!(numeric.unwrap_or_else(|| value.trim().parse().unwrap_or(0.0)));
         entity.attributes["raw"] = serde_json::Value::String(value.to_string());
+        // Keep `brightness` in step with a level command. The HAP mapper only
+        // emits the Brightness characteristic from this attribute, so leaving
+        // it stale means the controller reads back the old percentage (and a
+        // freshly-registered light has no Brightness characteristic at all).
+        if is_light {
+            if let Some(level) = numeric {
+                entity.attributes["brightness"] =
+                    serde_json::json!(level.clamp(0.0, 255.0) as u64);
+            }
+        }
         // Publish with the merged attributes FIRST, then persist, so the
         // publisher never sees the pre-merge (attribute-destroying) view.
         if let Some(publisher) = self.publisher.lock().unwrap().clone() {
@@ -450,6 +472,44 @@ mod tests {
         assert_eq!(got.attributes["config"]["~"].as_str(), Some("LeftGarage"));
         assert_eq!(got.attributes["brightness"].as_u64(), Some(42));
         assert_eq!(got.attributes["device_class"].as_str(), Some("garage"));
+    }
+
+    #[test]
+    fn brightness_write_updates_attribute_and_keeps_light_on() {
+        // HAP writes Brightness on its own (no separate On write). The entity
+        // must stay `on` and the `brightness` attribute the mapper reads must
+        // follow, otherwise the Home app shows "off at 60%".
+        let e = Entities::new();
+        let mut entity = Entity::new("light.kitchen", "Kitchen", EntityPlatform::Mqtt);
+        entity.state = EntityState::On;
+        entity.attributes = serde_json::json!({"brightness": 10, "topic_path": "x/y"});
+        e.upsert(entity);
+
+        let got = e.set("light.kitchen", "60").unwrap();
+        assert_eq!(got.state, EntityState::On);
+        assert_eq!(got.attributes["brightness"].as_u64(), Some(60));
+        assert_eq!(got.attributes["value"].as_f64(), Some(60.0));
+
+        // A level of 0 means off, not "unknown".
+        let got = e.set("light.kitchen", "0").unwrap();
+        assert_eq!(got.state, EntityState::Off);
+        assert_eq!(got.attributes["brightness"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn numeric_write_on_a_non_light_keeps_the_state() {
+        // Covers/climate write numbers too (position, setpoint); those must not
+        // be turned into On/Off by the light rule.
+        let e = Entities::new();
+        let mut entity = Entity::new("cover.left_garage", "Left Garage", EntityPlatform::Mqtt);
+        entity.state = EntityState::On;
+        entity.attributes = serde_json::json!({"command_topic": "~/command/door"});
+        e.upsert(entity);
+
+        let got = e.set("cover.left_garage", "50").unwrap();
+        assert_eq!(got.state, EntityState::On);
+        assert!(got.attributes.get("brightness").is_none());
+        assert_eq!(got.attributes["command_topic"].as_str(), Some("~/command/door"));
     }
 
     #[test]
