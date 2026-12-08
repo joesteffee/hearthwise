@@ -124,6 +124,13 @@ impl HistoryRecorder {
                 db.history_stats(&entity_id, &start_ts, &end_ts)?
             };
             if stats.samples == 0 {
+                if stats.total_rows > 0 {
+                    tracing::debug!(
+                        entity_id,
+                        total_rows = stats.total_rows,
+                        "rollup skipped: entity has rows but no numeric values in window (non-numeric state?)"
+                    );
+                }
                 continue;
             }
             let db = self.db.lock().unwrap();

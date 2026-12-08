@@ -36,6 +36,11 @@ pub struct HistoryStats {
     pub mean: f64,
     pub min: f64,
     pub max: f64,
+    /// Total rows in the window (including non-numeric values that
+    /// `filter_map` silently drops). `samples > 0` means at least one
+    /// value parsed as f64; `total_rows > 0 && samples == 0` means
+    /// every value was non-numeric (e.g. "on", "off", "closed").
+    pub total_rows: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -212,9 +217,10 @@ impl Db {
         let values = stmt
             .query_map(params![entity_id, from, to], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let total_rows = values.len() as u64;
         let numbers: Vec<f64> = values.iter().filter_map(|v| v.parse::<f64>().ok()).collect();
         if numbers.is_empty() {
-            return Ok(HistoryStats::default());
+            return Ok(HistoryStats { total_rows, ..Default::default() });
         }
         let sum: f64 = numbers.iter().sum();
         let mean = sum / numbers.len() as f64;
@@ -222,6 +228,7 @@ impl Db {
         let max = numbers.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         Ok(HistoryStats {
             samples: numbers.len() as u64,
+            total_rows,
             mean,
             min,
             max,
