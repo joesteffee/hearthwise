@@ -11,6 +11,7 @@ use hearthwise::db;
 use hearthwise::entities;
 use hearthwise::history;
 use hearthwise::homekit;
+use hearthwise::matter;
 use hearthwise::mcp;
 use hearthwise::mqtt;
 use hearthwise::modules;
@@ -159,6 +160,26 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
                 let status = format!("error: {e:#}");
                 homekit_status = Arc::new(move || status.clone());
             }
+        }
+    }
+
+    // Matter (optional): a single OnOff light node on Ethernet, run by the
+    // bridge on its own OS thread (the rs-matter futures need a 16 MiB stack
+    // and an async-io reactor, neither of which is the tokio runtime). The
+    // bridge thread itself waits for the first exposed entity, because the
+    // entity registry is in-memory and fills asynchronously via MQTT discovery.
+    let mut _matter_guard = None;
+    if config.matter.enabled {
+        match matter::start_matter_bridge(&config, entities.clone()) {
+            Ok(handle) => {
+                tracing::info!(
+                    port = handle.port,
+                    expose = ?config.matter.expose,
+                    "matter bridge thread started"
+                );
+                _matter_guard = Some(handle);
+            }
+            Err(e) => tracing::warn!("matter failed to start: {e}"),
         }
     }
 

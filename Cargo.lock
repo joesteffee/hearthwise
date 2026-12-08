@@ -1398,6 +1398,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "embassy-time-queue-utils",
  "futures-lite",
  "futures-util",
  "hmac 0.12.1",

@@ -36,6 +36,16 @@ rs-matter = { version = "0.5.1", default-features = false, features = ["os", "ru
 # and futures_lite::future::block_on to drive the stack on its own OS thread.
 static_cell = "2"
 futures-lite = "2"
+# Upstream defect workaround — see the comment on the [patch.crates-io] block.
+# embassy-time's `std` feature pulls in `embassy-time-queue-utils` 0.3.2 with no
+# `generic-queue-*` feature, so it selects the *integrated* timer queue, whose
+# `TimerQueueItem::from_embassy_waker` calls the extern
+# `__embassy_time_queue_item_from_waker` that only embassy-executor provides (and
+# embassy-executor is not in this dependency graph). rs-matter's own dev-dependencies
+# enable `generic-queue-64` for exactly this reason.
+# This is a plain dependency (NOT a patch and NOT a version change): it adds a feature
+# to an already-present transitive crate, which cargo unifies across the graph.
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
 
 [profile.release]
 lto = "thin"
