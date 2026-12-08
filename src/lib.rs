@@ -14,3 +14,4 @@ pub mod mcp;
 pub mod mqtt;
 pub mod modules;
 pub mod web;
+pub mod matter;

@@ -67,6 +67,41 @@ pub struct HomekitConfig {
     pub expose: Vec<String>,
 }
 
+/// Matter bridge configuration. Exposes a curated subset of hearthwise
+/// entities to Apple Home / Alexa over Matter (one bridged endpoint each).
+///
+/// `max_devices` is enforced against the number of eligible entities and must
+/// stay safely under the real bridged-device ceiling (~50 for Alexa), so the
+/// default is 40. When the cap is hit, the bridge logs a warning and exposes
+/// only the first `max_devices` eligible entities.
+#[derive(Debug, Clone)]
+pub struct MatterConfig {
+    pub enabled: bool,
+    /// UDP port the Matter stack listens on (default 5540).
+    pub port: u16,
+    /// Commissioning discriminator (default 3840).
+    pub discriminator: u16,
+    /// Setup PIN code (default the Matter test PIN "20202021").
+    pub passcode: String,
+    /// Expose patterns (same glob semantics as `homekit.expose`).
+    pub expose: Vec<String>,
+    /// Hard cap on bridged endpoints; enforced + logged when hit.
+    pub max_devices: u16,
+}
+
+impl Default for MatterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 5540,
+            discriminator: 3840,
+            passcode: "20202021".to_string(),
+            expose: vec!["switch.*".to_string(), "light.*".to_string()],
+            max_devices: 40,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpConfig {
     pub enabled: bool,
@@ -103,6 +138,7 @@ pub struct Config {
     pub entities: HashMap<String, EntityOverride>,
     pub public_url: Option<String>,
     pub homekit: HomekitConfig,
+    pub matter: MatterConfig,
     pub mcp: McpConfig,
     pub automations: AutomationsConfig,
     pub history: HistoryConfig,
@@ -119,6 +155,7 @@ struct RawConfig {
     entities: Option<HashMap<String, EntityOverride>>,
     public_url: Option<String>,
     homekit: Option<RawHomekit>,
+    matter: Option<RawMatter>,
     mcp: Option<RawMcp>,
     automations: Option<RawAutomations>,
     history: Option<RawHistory>,
@@ -150,6 +187,16 @@ struct RawHomekit {
     host: Option<String>,
     port: Option<u16>,
     expose: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawMatter {
+    enabled: Option<bool>,
+    port: Option<u16>,
+    discriminator: Option<u16>,
+    passcode: Option<String>,
+    expose: Option<Vec<String>>,
+    max_devices: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -362,6 +409,21 @@ impl Config {
             ]
         });
 
+        let matter_raw = raw.matter.unwrap_or_default();
+        let matter = MatterConfig {
+            enabled: matter_raw.enabled.unwrap_or(false),
+            port: matter_raw.port.unwrap_or(5540),
+            discriminator: matter_raw.discriminator.unwrap_or(3840),
+            passcode: matter_raw
+                .passcode
+                .clone()
+                .unwrap_or_else(|| "20202021".to_string()),
+            expose: matter_raw.expose.clone().unwrap_or_else(|| {
+                vec!["switch.*".to_string(), "light.*".to_string()]
+            }),
+            max_devices: matter_raw.max_devices.unwrap_or(40),
+        };
+
         let automations = raw.automations.unwrap_or_default();
         let automations_file = automations.file.clone()
             .map(PathBuf::from)
@@ -396,6 +458,7 @@ impl Config {
                 port: homekit.port.unwrap_or(51826),
                 expose: homekit_expose,
             },
+            matter,
             mcp: McpConfig {
                 enabled: raw.mcp.as_ref().and_then(|m| m.enabled).unwrap_or(false),
                 path: raw.mcp.as_ref().and_then(|m| m.path.clone()).unwrap_or_else(|| "/mcp".to_string()),
@@ -420,6 +483,12 @@ impl Config {
     /// Whether a given entity_id should be exposed to HomeKit per the expose globs.
     pub fn homekit_exposes(&self, entity_id: &str) -> bool {
         self.homekit.expose.iter().any(|pattern| glob_match(pattern, entity_id))
+    }
+
+    /// Whether a given entity_id should be exposed to the Matter bridge per the
+    /// `matter.expose` globs (same matcher as HomeKit).
+    pub fn matter_exposes(&self, entity_id: &str) -> bool {
+        self.matter.expose.iter().any(|pattern| glob_match(pattern, entity_id))
     }
 
     pub fn local_tokens(&self) -> Vec<&str> {
@@ -507,6 +576,7 @@ mod tests {
             entities: HashMap::new(),
             public_url: None,
             homekit: HomekitConfig { enabled: false, service_name: "t".to_string(), host: "0.0.0.0".to_string(), port: 51826, expose: vec!["switch.*".to_string()] },
+            matter: MatterConfig::default(),
             mcp: McpConfig { enabled: false, path: "/mcp".to_string() },
             automations: AutomationsConfig { enabled: false, file: PathBuf::from("automations.yaml"), auto_migrate: false },
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
@@ -514,6 +584,57 @@ mod tests {
         };
         assert!(cfg.homekit_exposes("switch.stairs"));
         assert!(!cfg.homekit_exposes("sensor.garage"));
+    }
+
+    #[test]
+    fn matter_config_defaults() {
+        let m = MatterConfig::default();
+        assert!(!m.enabled, "the bridge must be opt-in");
+        assert_eq!(m.port, 5540);
+        assert_eq!(m.discriminator, 3840);
+        assert_eq!(m.passcode, "20202021");
+        assert_eq!(m.expose, vec!["switch.*", "light.*"]);
+        assert_eq!(m.max_devices, 40);
+        // Alexa's real bridged-device ceiling is ~50, not 100; the default cap
+        // must stay safely under it.
+        assert!(m.max_devices < 50, "max_devices default must be under ~50");
+    }
+
+    #[test]
+    fn matter_config_parses_custom_section() {
+        let raw: RawConfig = serde_yml::from_str(
+            "listen_addr: x:1\ndata_dir: /tmp\nmatter:\n  enabled: true\n  port: 5555\n  discriminator: 1234\n  passcode: \"20202022\"\n  expose:\n    - light.kitchen\n    - switch.*\n  max_devices: 25\n",
+        )
+        .expect("matter section must parse");
+        let m = raw.matter.expect("matter section present");
+        assert_eq!(m.enabled, Some(true));
+        assert_eq!(m.port, Some(5555));
+        assert_eq!(m.discriminator, Some(1234));
+        assert_eq!(m.passcode.as_deref(), Some("20202022"));
+        assert_eq!(m.expose.unwrap(), vec!["light.kitchen".to_string(), "switch.*".to_string()]);
+        assert_eq!(m.max_devices, Some(25));
+    }
+
+    #[test]
+    fn matter_exposes_uses_the_same_glob_matcher() {
+        let cfg = Config {
+            listen_addr: "0.0.0.0:3000".to_string(),
+            data_dir: PathBuf::from("/tmp"),
+            api_tokens: ApiTokens::default(),
+            mqtt: MqttConfig { broker: "b".to_string(), username: None, password: None, prefix: "homeassistant".to_string(), prefixes: vec!["homeassistant".to_string()], entity_overrides: HashMap::new(), relay_to_broker: true },
+            entities: HashMap::new(),
+            public_url: None,
+            homekit: HomekitConfig { enabled: false, service_name: "t".to_string(), host: "0.0.0.0".to_string(), port: 51826, expose: vec!["switch.*".to_string()] },
+            matter: MatterConfig { enabled: false, port: 5540, discriminator: 3840, passcode: "20202021".to_string(), expose: vec!["switch.*".to_string(), "light.*".to_string()], max_devices: 40 },
+            mcp: McpConfig { enabled: false, path: "/mcp".to_string() },
+            automations: AutomationsConfig { enabled: false, file: PathBuf::from("automations.yaml"), auto_migrate: false },
+            history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
+            modules: ModulesConfig::default(),
+        };
+        assert!(cfg.matter_exposes("switch.stairs"));
+        assert!(cfg.matter_exposes("light.kitchen"));
+        assert!(!cfg.matter_exposes("sensor.garage"));
+        assert!(!cfg.matter_exposes("cover.left_garage"));
     }
 
     #[test]

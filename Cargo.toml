@@ -30,6 +30,12 @@ futures-util = "0.3"
 homecore = "0.1.0-alpha.0"
 homecore-hap = { version = "0.1.0-alpha.0", features = ["hap-server"] }
 tokio-stream = "0.1"
+rs-matter = { version = "0.5.1", default-features = false, features = ["os", "rustcrypto", "log", "send-sync"] }
+# rs-matter only declares static_cell/futures-lite as dev-dependencies, but the
+# bridge needs both directly: StaticCell for the statically-allocated MatterStack
+# and futures_lite::future::block_on to drive the stack on its own OS thread.
+static_cell = "2"
+futures-lite = "2"
 
 [profile.release]
 lto = "thin"
@@ -37,6 +43,13 @@ codegen-units = 1
 
 [patch.crates-io]
 homecore-hap = { path = "vendor/homecore-hap" }
+# srp 0.7.0-rc.3 (pinned exactly by vendor/homecore-hap) calls `Output<D>::ct_eq(&[u8])`,
+# which only compiles when `hybrid-array/subtle` is OFF. rs-matter's `rustcrypto` feature
+# pulls elliptic-curve -> crypto-bigint/subtle -> hybrid-array/subtle, which adds a
+# competing `impl ConstantTimeEq for Array<u8, N>` and breaks method resolution (E0308).
+# Vendored copy routes through `.as_slice()` so the slice impl is used unambiguously.
+# Semantics are identical (same bytes, constant-time).
+srp = { path = "vendor/srp" }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

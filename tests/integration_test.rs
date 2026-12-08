@@ -373,6 +373,7 @@ fn build_api_state(dir: &Path) -> Arc<hearthwise::api::AppState> {
             port: 51826,
             expose: vec![],
         },
+        matter: hearthwise::config::MatterConfig::default(),
         mcp: hearthwise::config::McpConfig { enabled: true, path: "/mcp".to_string() },
         automations: hearthwise::config::AutomationsConfig {
             enabled: false,
