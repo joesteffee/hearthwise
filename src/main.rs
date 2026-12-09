@@ -15,6 +15,7 @@ use hearthwise::matter;
 use hearthwise::mcp;
 use hearthwise::mqtt;
 use hearthwise::modules;
+use hearthwise::ramps;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -181,6 +182,20 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
             }
             Err(e) => tracing::warn!("matter failed to start: {e}"),
         }
+    }
+
+    // Virtual ramp switches (optional): a switch entity whose `on` edge starts a
+    // timed brightness ramp on a light, then clears itself. Registered here —
+    // after the entity registry, HomeKit and Matter are up — so the new
+    // `switch.*` entities are picked up by the HomeKit mirror loop and
+    // advertised live, and Matter sees them too. A ramp that fails to register
+    // or start only logs: it must not take the daemon down.
+    if config.ramps.is_empty() {
+        tracing::debug!("ramps: nothing to run (disabled or no ramps configured)");
+    } else {
+        let specs = ramps::register_switches(&entities, &config.ramps.specs);
+        let spawned = ramps::spawn_watchers(entities.clone(), specs);
+        tracing::info!(spawned, "ramps: watchers started");
     }
 
     // Shared state

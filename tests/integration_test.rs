@@ -382,6 +382,7 @@ fn build_api_state(dir: &Path) -> Arc<hearthwise::api::AppState> {
         },
         history: hearthwise::config::HistoryConfig { raw_days: 13, rollup_days: 1825 },
         modules: hearthwise::config::ModulesConfig::default(),
+        ramps: hearthwise::config::RampsConfig::default(),
     });
     Arc::new(hearthwise::api::AppState {
         entities,

@@ -13,5 +13,6 @@ pub mod homekit;
 pub mod mcp;
 pub mod mqtt;
 pub mod modules;
+pub mod ramps;
 pub mod web;
 pub mod matter;

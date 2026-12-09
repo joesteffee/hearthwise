@@ -16,6 +16,8 @@ use serde::Deserialize;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
+use crate::ramps::{RampDirection, RampSpec, MAX_BRIGHTNESS_PERCENT};
+
 const VAULT_ENDPOINT: &str = "https://vault.somewhat.me/api/object";
 const VAULT_TOKEN_FILE: &str = "/secrets/vault_token";
 
@@ -128,6 +130,33 @@ pub struct ModulesConfig {
     pub envoy: bool,
 }
 
+/// One virtual "ramp" switch, from the yaml `ramps:` list.
+///
+/// A ramp is a switch whose `on` edge starts a timed brightness walk on a
+/// light entity; the switch then clears itself. This is hearthwise's native
+/// replacement for Home Assistant `mode: restart` + `repeat count:` + `delay`
+/// automations, which the yaml automation subset cannot express (see
+/// `crate::ramps`). The ramp itself is defined in
+/// [`hearthwise::ramps::RampSpec`]; this struct is only the yaml view.
+///
+/// Durations are whole seconds and are stored as `Duration`s. A ramp level is
+/// a **percent 0..=100** — the same unit HAP Brightness and HA's
+/// `brightness_step_pct` use (see the `ramps` module docs).
+#[derive(Debug, Clone, Default)]
+pub struct RampsConfig {
+    /// Master switch. `false` registers nothing and spawns nothing.
+    pub enabled: bool,
+    /// The configured ramps.
+    pub specs: Vec<RampSpec>,
+}
+
+impl RampsConfig {
+    /// Nothing to run: the daemon must leave ramps alone.
+    pub fn is_empty(&self) -> bool {
+        !self.enabled || self.specs.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: String,
@@ -143,6 +172,9 @@ pub struct Config {
     pub automations: AutomationsConfig,
     pub history: HistoryConfig,
     pub modules: ModulesConfig,
+    /// Virtual ramp switches (yaml `ramps:`). Absent section => the built-in
+    /// Kids Room ramps; an empty list => no ramps at all.
+    pub ramps: RampsConfig,
 }
 
 /// Raw config shape (every key optional; resolved in `Config::from_raw`).
@@ -160,6 +192,9 @@ struct RawConfig {
     automations: Option<RawAutomations>,
     history: Option<RawHistory>,
     modules: Option<RawModules>,
+    /// `None` when the whole `ramps:` section is absent (=> built-in ramps);
+    /// `Some` with an empty list when it is present but empty (=> no ramps).
+    ramps: Option<RawRamps>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -223,6 +258,40 @@ struct RawModules {
     power: Option<bool>,
     solar: Option<bool>,
     envoy: Option<bool>,
+}
+
+/// Raw `ramps:` section. `enabled` defaults to `true` when the section exists
+/// (listing ramps means wanting them); `ramps` defaults to the empty list.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawRamps {
+    enabled: Option<bool>,
+    ramps: Option<Vec<RawRamp>>,
+}
+
+/// Raw single ramp entry. Every field is optional so a typo cannot take the
+/// daemon down: unresolved entries are dropped with a warning in
+/// `Config::from_raw` rather than failing the whole config.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawRamp {
+    /// Stable id used in logs; defaults to the switch entity id.
+    name: Option<String>,
+    /// Entity id of the trigger switch (required).
+    switch: Option<String>,
+    /// Entity id of the light the ramp drives (required).
+    light: Option<String>,
+    /// `up` / `down` (aliases `sunrise` / `sunset`). Required.
+    direction: Option<String>,
+    /// Number of steps (required).
+    steps: Option<u16>,
+    /// Seconds between steps (default 0).
+    step_delay_secs: Option<u64>,
+    /// Starting percent. For `up` it is the floor the ramp climbs from
+    /// (default 0); for `down` it is the fallback used when the light carries
+    /// no brightness yet (default 20).
+    start_percent: Option<u8>,
+    /// Seconds to wait after the last step, before the light goes off (down
+    /// ramps) and before the switch self-clears (default 0).
+    end_delay_secs: Option<u64>,
 }
 
 fn extract_vault_secret(value: &Value) -> Option<String> {
@@ -432,6 +501,7 @@ impl Config {
         let history = raw.history.unwrap_or_default();
 
         let modules = raw.modules.unwrap_or_default();
+        let ramps = resolve_ramps(raw.ramps.as_ref());
 
         let path = PathBuf::from(&data_dir);
         std::fs::create_dir_all(&path).with_context(|| format!("cannot create data_dir {}", path.display()))?;
@@ -477,6 +547,7 @@ impl Config {
                 solar: modules.solar.unwrap_or(true),
                 envoy: modules.envoy.unwrap_or(true),
             },
+            ramps,
         })
     }
 
@@ -552,6 +623,128 @@ pub fn glob_match(pattern: &str, entity_id: &str) -> bool {
     pattern == entity_id
 }
 
+/// Default starting level when a ramp omits `start_percent`: an up ramp climbs
+/// from darkness; a down ramp needs a non-zero floor to have anything to dim.
+const DEFAULT_START_UP: u8 = 0;
+const DEFAULT_START_DOWN: u8 = 20;
+
+/// Resolve the yaml `ramps:` section into a [`RampsConfig`].
+///
+/// Three cases, and the difference matters:
+///
+/// * **Section absent** (`None`) — ramps are on, with the two built-in Kids
+///   Room ramps (`crate::ramps::builtin_specs`). Configs that never mention
+///   ramps keep working unchanged, so the ramps are native with no yaml edit on
+///   the NAS.
+/// * **Section present but empty** (`ramps: []`) — honoured literally: no
+///   ramps. Someone who writes the section and leaves it empty has said "none",
+///   so the built-ins are not injected behind their back.
+/// * **Section present with entries** — exactly those ramps; built-ins are not
+///   added, so a non-empty list replaces the defaults.
+///
+/// Individual entries that cannot be resolved (missing `switch`/`light`, an
+/// unknown `direction`, `steps: 0`, an over-range `start_percent`) are dropped
+/// with a warning instead of failing the config load: one bad ramp must not stop
+/// the daemon. `ramps.enabled` defaults to `true` when the section is present.
+fn resolve_ramps(raw: Option<&RawRamps>) -> RampsConfig {
+    let Some(raw) = raw else {
+        return RampsConfig {
+            enabled: true,
+            specs: crate::ramps::builtin_specs(),
+        };
+    };
+    let enabled = raw.enabled.unwrap_or(true);
+    let mut specs: Vec<RampSpec> = Vec::new();
+    for entry in raw.ramps.iter().flatten() {
+        match resolve_ramp(entry) {
+            Ok(spec) => specs.push(spec),
+            Err(reason) => tracing::warn!("ramps: ignoring entry: {reason}"),
+        }
+    }
+    RampsConfig { enabled, specs }
+}
+
+/// Turn one yaml ramp entry into a [`RampSpec`], or explain why it cannot be
+/// used. Never panics; the caller decides whether to skip the entry.
+fn resolve_ramp(entry: &RawRamp) -> Result<RampSpec, String> {
+    let switch_entity_id = entry
+        .switch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`switch:` entity id is required")?
+        .to_string();
+    let light_entity_id = entry
+        .light
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("ramp on {switch_entity_id}: `light:` entity id is required")
+        })?
+        .to_string();
+    let direction_raw = entry
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("ramp on {switch_entity_id}: `direction:` is required (up or down)")
+        })?;
+    let direction = RampDirection::parse(direction_raw).ok_or_else(|| {
+        format!(
+            "ramp on {switch_entity_id}: unknown direction {direction_raw:?} (expected up or down)"
+        )
+    })?;
+    let steps = entry
+        .steps
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            format!("ramp on {switch_entity_id}: `steps:` must be greater than 0")
+        })?;
+
+    // Defaults differ by direction (see DEFAULT_START_*). An explicit value is
+    // taken as-is; a value above the percent ceiling is rejected here so the
+    // same rule cannot silently become a saturating no-op ramp.
+    let start_percent = match direction {
+        RampDirection::Up => entry.start_percent.unwrap_or(DEFAULT_START_UP),
+        RampDirection::Down => entry.start_percent.unwrap_or(DEFAULT_START_DOWN),
+    };
+    if start_percent > MAX_BRIGHTNESS_PERCENT {
+        return Err(format!(
+            "ramp on {switch_entity_id}: start_percent {start_percent} exceeds {MAX_BRIGHTNESS_PERCENT}"
+        ));
+    }
+
+    let name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // No `name:` -> the entity id title-cased, which is what the registry would
+    // derive anyway (and what Apple Home shows).
+    let display_name = name
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::entities::derive_name_from_id(&switch_entity_id));
+    let id = name
+        .map(str::to_string)
+        // `name:` doubles as the log identifier; the switch entity id stays the
+        // authoritative trigger either way.
+        .unwrap_or_else(|| switch_entity_id.clone());
+
+    Ok(RampSpec {
+        id,
+        switch_entity_id,
+        light_entity_id,
+        display_name,
+        direction,
+        steps,
+        step_delay: std::time::Duration::from_secs(entry.step_delay_secs.unwrap_or(0)),
+        start_percent,
+        end_delay: std::time::Duration::from_secs(entry.end_delay_secs.unwrap_or(0)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +774,7 @@ mod tests {
             automations: AutomationsConfig { enabled: false, file: PathBuf::from("automations.yaml"), auto_migrate: false },
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
             modules: ModulesConfig::default(),
+            ramps: RampsConfig::default(),
         };
         assert!(cfg.homekit_exposes("switch.stairs"));
         assert!(!cfg.homekit_exposes("sensor.garage"));
@@ -630,6 +824,7 @@ mod tests {
             automations: AutomationsConfig { enabled: false, file: PathBuf::from("automations.yaml"), auto_migrate: false },
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
             modules: ModulesConfig::default(),
+            ramps: RampsConfig::default(),
         };
         assert!(cfg.matter_exposes("switch.stairs"));
         assert!(cfg.matter_exposes("light.kitchen"));
@@ -717,5 +912,150 @@ mcp:
         assert_eq!(extract_vault_secret(&flat).as_deref(), Some("hunter2"));
         let empty: Value = serde_json::json!({});
         assert_eq!(extract_vault_secret(&empty), None);
+    }
+
+    // -- ramps ---------------------------------------------------------------
+
+    /// A config that mentions ramps, parsed straight into `RawConfig` and
+    /// resolved. Mirrors the yaml shape the NAS would use.
+    const RAMPS_YAML: &str = "
+listen_addr: 0.0.0.0:3000
+data_dir: /tmp/hearthwise-ramps-test
+mqtt:
+  broker: broker.local:1883
+ramps:
+  enabled: true
+  ramps:
+    - name: kids_room_sunrise
+      switch: switch.virtual_kids_room_sunrise
+      light: light.kids_room_38
+      direction: up
+      steps: 20
+      step_delay_secs: 45
+      start_percent: 0
+    - name: kids_room_sunset
+      switch: switch.virtual_kids_room_sunset
+      light: light.kids_room_38
+      direction: down
+      steps: 6
+      step_delay_secs: 225
+      start_percent: 20
+      end_delay_secs: 120
+";
+
+    #[tokio::test]
+    async fn ramps_section_round_trips() {
+        use std::time::Duration;
+        let raw: RawConfig = serde_yml::from_str(RAMPS_YAML).expect("ramps section must parse");
+        let cfg = Config::from_raw(raw).await.expect("config must resolve");
+        assert!(cfg.ramps.enabled);
+        assert_eq!(cfg.ramps.specs.len(), 2);
+
+        let sunrise = &cfg.ramps.specs[0];
+        assert_eq!(sunrise.id, "kids_room_sunrise");
+        assert_eq!(sunrise.switch_entity_id, "switch.virtual_kids_room_sunrise");
+        assert_eq!(sunrise.light_entity_id, "light.kids_room_38");
+        assert_eq!(sunrise.display_name, "kids_room_sunrise");
+        assert_eq!(sunrise.direction, RampDirection::Up);
+        assert_eq!(sunrise.steps, 20);
+        assert_eq!(sunrise.step_delay, Duration::from_secs(45));
+        assert_eq!(sunrise.start_percent, 0);
+        assert_eq!(sunrise.end_delay, Duration::ZERO);
+
+        let sunset = &cfg.ramps.specs[1];
+        assert_eq!(sunset.switch_entity_id, "switch.virtual_kids_room_sunset");
+        assert_eq!(sunset.direction, RampDirection::Down);
+        assert_eq!(sunset.steps, 6);
+        assert_eq!(sunset.step_delay, Duration::from_secs(225));
+        assert_eq!(sunset.start_percent, 20);
+        assert_eq!(sunset.end_delay, Duration::from_secs(120));
+
+        // Both resolved specs must survive the runtime validator too, so the
+        // yaml shape and the runner can never drift apart.
+        for spec in &cfg.ramps.specs {
+            assert!(
+                crate::ramps::validate_spec(spec).is_ok(),
+                "resolved ramp {:?} must be valid", spec.id
+            );
+        }
+
+    }
+
+    #[tokio::test]
+    async fn config_without_a_ramps_key_still_parses() {
+        // The pre-ramps config shape: no `ramps:` section at all. It must parse
+        // (existing configs are unaffected) and must resolve to the built-in
+        // Kids Room ramps.
+        let raw: RawConfig = serde_yml::from_str(
+            "listen_addr: 0.0.0.0:3000\ndata_dir: /tmp/hearthwise-no-ramps-test\nmqtt:\n  broker: broker.local:1883\nhomekit:\n  enabled: false\n",
+        )
+        .expect("a config without a ramps: key must parse");
+        assert!(raw.ramps.is_none(), "the ramps key must stay absent");
+        let cfg = Config::from_raw(raw).await.expect("config must resolve");
+        assert!(cfg.ramps.enabled);
+        assert_eq!(cfg.ramps.specs.len(), 2);
+        assert_eq!(
+            cfg.ramps.specs[0].switch_entity_id,
+            "switch.virtual_kids_room_sunrise"
+        );
+        assert_eq!(
+            cfg.ramps.specs[1].switch_entity_id,
+            "switch.virtual_kids_room_sunset"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_ramps_list_means_no_ramps() {
+        // `ramps:` present but empty is a deliberate "none": the built-ins must
+        // NOT be injected behind the user's back.
+        let raw: RawConfig = serde_yml::from_str(
+            "listen_addr: x:1\ndata_dir: /tmp\nmqtt:\n  broker: b\nramps:\n  enabled: true\n  ramps: []\n",
+        )
+        .expect("an empty ramps list must parse");
+        let cfg = Config::from_raw(raw).await.expect("config must resolve");
+        assert!(cfg.ramps.enabled);
+        assert!(cfg.ramps.specs.is_empty());
+        assert!(cfg.ramps.is_empty(), "no specs means nothing to run");
+    }
+
+    #[tokio::test]
+    async fn ramps_defaults_and_disabled_flag() {
+        use std::time::Duration;
+        // Section present, only `enabled: false`: no entries, nothing runs.
+        let raw: RawConfig = serde_yml::from_str("listen_addr: x:1\ndata_dir: /tmp\nmqtt:\n  broker: b\nramps:\n  enabled: false\n").unwrap();
+        let cfg = Config::from_raw(raw).await.unwrap();
+        assert!(!cfg.ramps.enabled);
+        assert!(cfg.ramps.is_empty());
+
+        // Entries with no `name:` get the switch entity id as id and the
+        // title-cased entity id as display name; missing delays default to 0;
+        // a down ramp with no start_percent gets the non-zero default.
+        let raw: RawConfig = serde_yml::from_str(
+            "listen_addr: x:1\ndata_dir: /tmp\nmqtt:\n  broker: b\nramps:\n  ramps:\n    - switch: switch.hall_ramp\n      light: light.hall\n      direction: down\n      steps: 4\n",
+        )
+        .unwrap();
+        let cfg = Config::from_raw(raw).await.unwrap();
+        assert_eq!(cfg.ramps.specs.len(), 1);
+        let spec = &cfg.ramps.specs[0];
+        assert_eq!(spec.id, "switch.hall_ramp");
+        assert_eq!(spec.display_name, "Hall Ramp");
+        assert_eq!(spec.start_percent, DEFAULT_START_DOWN);
+        assert_eq!(spec.step_delay, Duration::ZERO);
+        assert_eq!(spec.end_delay, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_bad_ramp_entry_is_dropped_not_fatal() {
+        // One unusable entry must not stop the daemon: the good ramp survives,
+        // the bad ones are dropped.
+        let raw: RawConfig = serde_yml::from_str(
+            "listen_addr: x:1\ndata_dir: /tmp\nmqtt:\n  broker: b\nramps:\n  ramps:\n    - switch: switch.no_light\n      direction: up\n      steps: 3\n    - switch: switch.bad_dir\n      light: light.x\n      direction: sideways\n      steps: 3\n    - switch: switch.zero_steps\n      light: light.x\n      direction: up\n      steps: 0\n    - switch: switch.good\n      light: light.x\n      direction: up\n      steps: 3\n",
+        )
+        .unwrap();
+        let cfg = Config::from_raw(raw).await.expect("config must resolve despite bad ramps");
+        assert_eq!(cfg.ramps.specs.len(), 1);
+        assert_eq!(cfg.ramps.specs[0].switch_entity_id, "switch.good");
+        // The bad entries must not have created phantom entities either.
+        assert!(crate::ramps::validate_spec(&cfg.ramps.specs[0]).is_ok());
     }
 }
