@@ -57,8 +57,17 @@ impl CommandPublisher for MqttCommandPublisher {
         attributes: &serde_json::Value,
     ) {
         let lower = value.to_ascii_lowercase();
-        let is_on = matches!(lower.as_str(), "on" | "1" | "true" | "open" | "unlock");
-        let is_off = matches!(lower.as_str(), "off" | "0" | "false" | "closed" | "lock");
+        // A light's numeric command is a brightness percentage (what HAP writes,
+        // and what the ramp steps write) — never a switch "on". Coercing "1" to
+        // ON made a dimmer jump to its previous level (the 22% bug: the first
+        // ramp step of 1% published "ON" and the dimmer went to 22).
+        let is_light = entity_id.starts_with("light.")
+            || attributes.get("device_class").and_then(|v| v.as_str()) == Some("light");
+        let numeric = value.trim().parse::<f64>().ok();
+        let is_on = matches!(lower.as_str(), "on" | "1" | "true" | "open" | "unlock")
+            && !(is_light && numeric.is_some());
+        let is_off = matches!(lower.as_str(), "off" | "0" | "false" | "closed" | "lock")
+            && !(is_light && numeric.is_some());
 
         // HA MQTT discovery entity: publish to its announced command_topic,
         // honouring payload_on/payload_off and the `~` base-topic shorthand.
@@ -1202,6 +1211,123 @@ mod tests {
         let cmd = rx.try_recv().unwrap();
         assert_eq!(cmd.topic, "LeftGarage/command/door");
         assert_eq!(cmd.payload, "OPEN");
+    }
+
+    #[test]
+    fn numeric_light_commands_publish_verbatim_not_on_off() {
+        // Regression for the "jumps to 22%" bug: a numeric command on a light
+        // is a brightness percentage, so "1" must be published as "1", never
+        // coerced to the switch payload ON (which made the dimmer jump back to
+        // its previous level).
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pub_ = MqttCommandPublisher::new(tx);
+        let attributes = serde_json::json!({
+            "device_class": "light",
+            "topic_path": "hearthwise/kids_room/38/0/currentValue",
+        });
+        pub_.publish_command(
+            "light.kids_room_38",
+            "1",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.topic, "hearthwise/kids_room/38/0/targetValue/set");
+        assert_eq!(cmd.payload, "1");
+
+        // A non-numeric value on a light still publishes verbatim.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let pub2 = MqttCommandPublisher::new(tx2);
+        pub2.publish_command(
+            "light.kids_room_38",
+            "73",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        let cmd2 = rx2.try_recv().unwrap();
+        assert_eq!(cmd2.payload, "73");
+
+        // "on"/"off" on a light remain switch vocabulary.
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let pub3 = MqttCommandPublisher::new(tx3);
+        pub3.publish_command(
+            "light.kids_room_38",
+            "on",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        let cmd3 = rx3.try_recv().unwrap();
+        assert_eq!(cmd3.payload, "ON");
+    }
+
+    #[test]
+    fn switch_numeric_values_still_publish_on_off() {
+        // The fix must NOT change switch behaviour: a numeric "1" on a switch
+        // is still a switch-on. Covers are unaffected ("open" -> OPEN).
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pub_ = MqttCommandPublisher::new(tx);
+        let attributes = serde_json::json!({
+            "topic_path": "hearthwise/garage/37/0/currentValue",
+        });
+        pub_.publish_command(
+            "switch.garage_37",
+            "1",
+            Some("hearthwise/garage/37/0/currentValue"),
+            &attributes,
+        );
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.payload, "ON");
+    }
+
+    #[test]
+    fn publish_command_numeric_light_level_is_verbatim_not_on_off() {
+        // The 22% bug: a ramp step of 1 on a dimmer used to coerce to "ON",
+        // so the zwavejs2mqtt targetValue/set jumped the light to its
+        // previous level instead of 1%. A numeric level on a light must be
+        // published verbatim (the percentage), while "on"/"off" still map.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pub_ = MqttCommandPublisher::new(tx);
+        let attributes = serde_json::json!({
+            "device_class": "light",
+            "brightness": 1,
+        });
+
+        // "1" on a light: verbatim percent, not "ON".
+        pub_.publish_command(
+            "light.kids_room_38",
+            "1",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.topic, "hearthwise/kids_room/38/0/targetValue/set");
+        assert_eq!(cmd.payload, "1", "a numeric light level must not be coerced to ON");
+
+        // "on"/"off" on a light still map to ON/OFF.
+        pub_.publish_command(
+            "light.kids_room_38",
+            "on",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        assert_eq!(rx.try_recv().unwrap().payload, "ON");
+        pub_.publish_command(
+            "light.kids_room_38",
+            "off",
+            Some("hearthwise/kids_room/38/0/currentValue"),
+            &attributes,
+        );
+        assert_eq!(rx.try_recv().unwrap().payload, "OFF");
+
+        // A numeric on a switch keeps the old ON/OFF behaviour (1 == on).
+        let switch_attrs = serde_json::json!({"device_class": "switch"});
+        pub_.publish_command(
+            "switch.something",
+            "1",
+            Some("hearthwise/switch/37/0/currentValue"),
+            &switch_attrs,
+        );
+        assert_eq!(rx.try_recv().unwrap().payload, "ON");
     }
 
     #[test]
