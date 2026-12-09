@@ -533,7 +533,7 @@ async fn run_ramp(entities: &Entities, spec: &RampSpec) -> RampResult {
     loop {
         // Control check first, every iteration: an off (or a fresh on) observed
         // before a write must not be overwritten by that write.
-        match poll_switch_control(entities, &spec, &mut rx) {
+        match poll_switch_control(entities, spec, &mut rx) {
             Control::Continue | Control::Wait => {}
             Control::Cancel => {
                 debug!(ramp = %spec.id, step, "ramp cancelled by the switch");
@@ -569,7 +569,7 @@ async fn run_ramp(entities: &Entities, spec: &RampSpec) -> RampResult {
             );
             return RampResult::LightGone;
         };
-        if !write_level(entities, &spec, percent) {
+        if !write_level(entities, spec, percent) {
             return RampResult::LightGone;
         }
         if step >= ramp.steps {
@@ -577,7 +577,7 @@ async fn run_ramp(entities: &Entities, spec: &RampSpec) -> RampResult {
         }
         // Interruptible pause: a cancel during the delay must take effect
         // immediately instead of after a full step delay.
-        match sleep_or_cancel(&spec, ramp.step_delay, &mut rx).await {
+        match sleep_or_cancel(spec, ramp.step_delay, &mut rx).await {
             Control::Cancel => return RampResult::Cancelled,
             Control::Restart => return RampResult::Restart,
             // Continue/Wait: the loop top re-polls and decides.
@@ -609,7 +609,7 @@ async fn run_ramp(entities: &Entities, spec: &RampSpec) -> RampResult {
                 "ramp could not switch the light off"
             );
         }
-        match sleep_or_cancel(&spec, ramp.end_delay, &mut rx).await {
+        match sleep_or_cancel(spec, ramp.end_delay, &mut rx).await {
             Control::Cancel => return RampResult::Cancelled,
             Control::Restart => return RampResult::Restart,
             Control::Continue | Control::Wait => {}
@@ -682,20 +682,16 @@ fn control_from_event(spec: &RampSpec, change: &StateChange) -> Option<Control> 
 /// registry is authoritative, so an `off` that was set without a broadcast
 /// still cancels.
 fn poll_switch_control(entities: &Entities, spec: &RampSpec, rx: &mut broadcast::Receiver<StateChange>) -> Control {
-    loop {
-        match rx.try_recv() {
-            Ok(change) => {
-                if let Some(control) = control_from_event(spec, &change) {
-                    return control;
-                }
-            }
-            // Nothing pending, or events were dropped (the ramp task was
-            // starved): fall through and let the registry decide.
-            Err(broadcast::error::TryRecvError::Empty)
-            | Err(broadcast::error::TryRecvError::Lagged(_))
-            | Err(broadcast::error::TryRecvError::Closed) => break,
+    // Consume every pending control edge; anything that is not this ramp's
+    // switch is simply discarded and the loop carries on.
+    while let Ok(change) = rx.try_recv() {
+        if let Some(control) = control_from_event(spec, &change) {
+            return control;
         }
     }
+    // Nothing pending (or events were dropped because this task was starved):
+    // the registry is authoritative, so an `off` set without a broadcast still
+    // cancels the ramp.
     if switch_is_on(entities, &spec.switch_entity_id) {
         Control::Continue
     } else {
@@ -888,10 +884,19 @@ mod tests {
         assert_eq!(sunset_percent(3, 4), None);
         assert_eq!(sunset_percent(1, 1), None);
         assert_eq!(sunset_percent(0, 1), None);
-        // A big step count clamps at 0 rather than wrapping/subtracting below.
+        // A big step count saturates at 0 rather than wrapping under, so every
+        // produced level is a legal percent below the starting one.
         for step in [50u16, 255, 65_535] {
-            assert!(sunset_percent(20, step).map_or(true, |p| p < 20 && p <= MAX_BRIGHTNESS_PERCENT));
+            if let Some(percent) = sunset_percent(20, step) {
+                assert!(
+                    percent < 20,
+                    "step {step} must not climb: got {percent}"
+                );
+            }
         }
+        // The floor is reached exactly at `initial`, never before.
+        assert_eq!(sunset_percent(20, 19), Some(1));
+        assert_eq!(sunset_percent(20, 20), None);
         // Step 0 is not part of the ramp (the runner is 1-based) but must not
         // produce an illegal value.
         assert_eq!(sunset_percent(20, 0), Some(20));
