@@ -406,9 +406,14 @@ async fn watcher_loop(entities: Arc<Entities>, spec: RampSpec, mut rx: broadcast
             }
             RampResult::Completed => {
                 // HA's self-clear (`switch.turn_off` on itself), after the ramp
-                // body and its trailing pause are done.
+                // body and its trailing pause are done. Then RE-ARM: an HA
+                // automation's trigger fires on every `on` edge, so the ramp
+                // must work for the whole daemon lifetime. Returning here (the
+                // old behaviour) killed the watcher task after the first
+                // successful ramp — the switch went dead until a restart.
                 clear_switch(&entities, &spec);
-                return;
+                debug!(ramp = %spec.id, "ramp completed; re-armed for the next press");
+                continue;
             }
             // Cancelled: the caller turned the switch off, which is exactly
             // HA's `mode: restart` cancel. The switch is already off, so the
@@ -1064,6 +1069,43 @@ mod tests {
         assert_eq!(light.state, EntityState::On);
         let sw = entities.get(&s.switch_entity_id).unwrap();
         assert_eq!(sw.state, EntityState::Off, "the switch must self-clear");
+    }
+
+    #[tokio::test]
+    async fn the_switch_works_again_after_a_completed_ramp() {
+        // HA's automation trigger fires on every `on` edge: a second press
+        // after a completed ramp must run the ramp again. The watcher task
+        // used to exit after the first `Completed`, leaving the switch dead
+        // until the daemon restarted.
+        let s = test_spec(30);
+        let entities = seeded(&s, 0);
+        spawn_watcher(entities.clone(), s.clone());
+
+        // First press: run to completion.
+        set_switch(&entities, &s.switch_entity_id, "on");
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(
+            entities.get(&s.light_entity_id).unwrap().attributes["brightness"].as_u64(),
+            Some(20)
+        );
+        assert_eq!(entities.get(&s.switch_entity_id).unwrap().state, EntityState::Off);
+
+        // Second press: the ramp must run again from the beginning.
+        set_switch(&entities, &s.switch_entity_id, "on");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let second = entities.get(&s.light_entity_id).unwrap().attributes["brightness"].as_u64();
+        assert!(
+            second.is_some() && second.unwrap() >= 1 && second.unwrap() < 20,
+            "the ramp must be running again after a completed ramp (brightness {second:?})"
+        );
+
+        // And it still finishes properly.
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(
+            entities.get(&s.light_entity_id).unwrap().attributes["brightness"].as_u64(),
+            Some(20)
+        );
+        assert_eq!(entities.get(&s.switch_entity_id).unwrap().state, EntityState::Off);
     }
 
     #[tokio::test]
