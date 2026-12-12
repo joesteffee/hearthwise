@@ -143,6 +143,12 @@ fn pct_to_level(pct: u8) -> u8 {
     ((pct as u16 * 254 + 50) / 100).clamp(1, 254) as u8
 }
 
+/// The Matter level to report for a hearthwise brightness percentage.
+/// `None` when the entity reports 0%, which is "off" rather than a dim level.
+fn reported_level(pct: u8) -> Option<u8> {
+    (pct > 0).then(|| pct_to_level(pct))
+}
+
 fn level_to_pct(level: u8) -> u8 {
     ((level as u16 * 100 + 127) / 254).clamp(1, 100) as u8
 }
@@ -290,7 +296,11 @@ impl LevelControlHooks for DeviceHooks {
                 let Some((_, pct)) = self.sample() else {
                     continue;
                 };
-                let level = pct_to_level(pct);
+                // 0% means "off", not a level: keep the last real level so an
+                // On command restores it instead of the 1/254 floor.
+                let Some(level) = reported_level(pct) else {
+                    continue;
+                };
                 if last != Some(level) {
                     last = Some(level);
                     *self.last_level.lock().unwrap() = Some(level);
@@ -740,7 +750,7 @@ async fn watch_window_requests(
 ) -> Result<(), Error> {
     loop {
         Timer::after(Duration::from_secs(1)).await;
-        let req = dir.join("open-window");
+        let req = dir.join("matter").join("open-window");
         if req.exists() {
             let _ = std::fs::remove_file(&req);
             tracing::info!("matter: commissioning window requested; opening (basic, original passcode)");
@@ -835,7 +845,7 @@ fn run_bridge(
                     Box::leak(Box::new(LevelControlHandler::new(
                         Dataver::new_rand(&mut rand),
                         ep,
-                        KV_BASE + ep * 4 + 1,
+                        KV_BASE + ep * 4 + 3,
                         DeviceHooks::new(entities.clone(), &spec.entity_id),
                     )));
                 on_off.init(Some(level));
@@ -1086,6 +1096,13 @@ mod tests {
         assert_eq!(level_to_pct(254), 100);
         assert_eq!(level_to_pct(1), 1);
         assert_eq!(level_to_pct(pct_to_level(55)), 55);
+    }
+
+    #[test]
+    fn zero_percent_is_off_not_a_dim_level() {
+        assert_eq!(reported_level(0), None);
+        assert_eq!(reported_level(1), Some(3));
+        assert_eq!(reported_level(100), Some(254));
     }
 
     #[test]
