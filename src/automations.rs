@@ -349,6 +349,14 @@ impl Automations {
                 }
             }
             Action::SetEntity { entity_id, value } => {
+                if self.already_in_state(entity_id, value) {
+                    tracing::debug!(
+                        entity_id,
+                        value,
+                        "set_entity: already in that state; skipping"
+                    );
+                    return;
+                }
                 if let Err(e) = self.entities.set(entity_id, value) {
                     tracing::warn!("set_entity {entity_id} -> {value}: {e}");
                 }
@@ -356,6 +364,22 @@ impl Automations {
             Action::Log { message } => {
                 tracing::info!("log: {message}");
             }
+        }
+    }
+
+    /// True when `value` is an on/off-style target the entity already satisfies.
+    ///
+    /// `Entities::set` broadcasts a `StateChange` even when nothing changed, so
+    /// two symmetric "turn X on when Y turns on" automations otherwise ping-pong
+    /// forever at full speed (which floods history and can wedge the process).
+    fn already_in_state(&self, entity_id: &str, value: &str) -> bool {
+        let Some(entity) = self.entities.get(entity_id) else {
+            return false;
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "open" | "unlock" => entity.state == EntityState::On,
+            "off" | "0" | "false" | "closed" | "lock" => entity.state == EntityState::Off,
+            _ => false,
         }
     }
 
@@ -982,6 +1006,35 @@ mod tests {
         a.run("stairs", "test").await;
         let e = registry.get("light.stairs").unwrap();
         assert_eq!(e.state, EntityState::On);
+    }
+
+    #[tokio::test]
+    async fn set_entity_to_the_current_state_is_not_rebroadcast() {
+        let registry = Arc::new(Entities::new());
+        let _ = registry.upsert(crate::entities::Entity::new(
+            "light.stairs",
+            "Stairs",
+            EntityPlatform::Mqtt,
+        ));
+        registry.set("light.stairs", "on").unwrap();
+        let mut rx = registry.subscribe();
+
+        let a = Automations::new(registry.clone(), None, None);
+        a.automations.lock().unwrap().push(Automation {
+            name: "noop".to_string(),
+            enabled: true,
+            trigger: Trigger::Command { name: "noop".to_string() },
+            condition: Vec::new(),
+            action: vec![Action::SetEntity {
+                entity_id: "light.stairs".to_string(),
+                value: "on".to_string(),
+            }],
+        });
+        a.run("noop", "test").await;
+
+        // The action was skipped, so no StateChange was emitted: this is what
+        // stops symmetric on/off automations from looping forever.
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
