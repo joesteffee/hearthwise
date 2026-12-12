@@ -118,10 +118,6 @@ struct Spec {
 
 fn kind_of(entity: &Entity) -> Option<Kind> {
     let domain = entity.id.split('.').next().unwrap_or("");
-    // Virtual switches are ramp triggers, not hardware.
-    if entity.id.starts_with("switch.virtual_") {
-        return None;
-    }
     match domain {
         "light" => Some(Kind::Light),
         "switch" => Some(Kind::Switch),
@@ -1081,12 +1077,16 @@ mod tests {
     }
 
     #[test]
-    fn kinds_map_by_domain_and_skip_virtual_switches() {
+    fn kinds_map_by_domain() {
         assert_eq!(kind_of(&ent("light.hall", EntityState::On, None)), Some(Kind::Light));
         assert_eq!(kind_of(&ent("switch.porch", EntityState::Off, None)), Some(Kind::Switch));
         assert_eq!(kind_of(&ent("cover.garage", EntityState::On, None)), Some(Kind::Cover));
         assert_eq!(kind_of(&ent("sensor.power", EntityState::On, None)), None);
-        assert_eq!(kind_of(&ent("switch.virtual_kids_room_sunrise", EntityState::Off, None)), None);
+        // Virtual ramp triggers are exposed as switches: pressing one starts a ramp.
+        assert_eq!(
+            kind_of(&ent("switch.virtual_kids_room_sunrise", EntityState::Off, None)),
+            Some(Kind::Switch)
+        );
     }
 
     #[test]
