@@ -1,110 +1,198 @@
-//! Matter bridge — a single OnOff light node on endpoint 1, running live on
-//! Linux Ethernet (Matter-over-UDP) via rs-matter 0.5.1 `MatterStack::run_eth`.
+//! Matter bridge — a multi-endpoint Aggregator exposing hearthwise entities over
+//! Ethernet/UDP 5540 to Matter controllers (Alexa, Apple Home, Google, …).
 //!
-//! Every `rs_matter::*` path below was grep-verified against the vendored
-//! registry source (`~/.cargo/registry/src/index.crates.io-*/rs-matter-*-0.5.1/`)
-//! and modelled on `rs-matter-stack-0.5.1/tests/drivers.rs`, which is the only
-//! complete, real `run_eth` bring-up in the crate (the `commissioning.rs` test
-//! in `rs-matter-0.5.1/tests/` uses the in-process `NoNetwork` transport and so
-//! never shows the real driver wiring).
+//! Endpoint layout:
+//!   0      root (system handlers)
+//!   1      Aggregator (0x000E) — the bridge itself
+//!   2..    one Bridged Node (0x0013) per exposed entity:
+//!            light.*  -> Dimmable Light (0x0101)  + OnOff + LevelControl
+//!            switch.* -> On/Off Plug-in Unit (0x010A) + OnOff
+//!            cover.*  -> Window Covering (0x0202) + WindowCovering
 //!
-//! Scope: one `DEV_TYPE_ON_OFF_LIGHT` node, one real entity on endpoint 1,
-//! real `DirKvBlobStore` persistence, `BuiltinMdns` responder. Out of scope:
-//! bridging, LevelControl, real (non-test) crypto, QR/commissioning UX.
+//! Every bridged endpoint carries Bridged Device Basic Information (0x0039),
+//! which Alexa's bridge support requires.
 //!
-//! # Threading
+//! Dispatch: rs-matter's chain is statically typed, so each cluster kind gets a
+//! `HandlerBank` — one Vec of same-typed per-endpoint handlers that implements
+//! `Handler` and selects by endpoint id. Non-capturing matchers route by the
+//! endpoint ranges recorded in statics when the node is built.
 //!
-//! The stack futures do not fit the default 2 MiB stack (`drivers.rs:765`
-//! carries the same comment and uses 16 MiB), and they are driven by
-//! `async-io`, not tokio. So the bridge owns a dedicated OS thread with a
-//! 16 MiB stack running `futures_lite::future::block_on`; tokio only learns
-//! about it through a oneshot that reports startup or a fatal error.
+//! Threading: the stack futures need ~16 MiB and run on `async-io`, not tokio,
+//! so the bridge owns a dedicated OS thread running `block_on`.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use rs_matter::crypto::{test_only_crypto, Crypto as _, Rng};
+use rs_matter::dm::clusters::app::level_control::{
+    self as lc, LevelControlHandler, LevelControlHooks,
+};
 use rs_matter::dm::clusters::app::on_off::{self, NoLevelControl, OnOffHooks};
-use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
+use rs_matter::dm::clusters::decl::{
+    bridged_device_basic_information as bdbih, window_covering as wc,
+};
+use rs_matter::dm::clusters::desc::{self, ClusterHandler as _, DescHandler, PartsMatcher};
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
+use rs_matter::dm::devices::{
+    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_DIMMABLE_LIGHT,
+    DEV_TYPE_ON_OFF_PLUG_IN_UNIT, DEV_TYPE_WINDOW_COVERING,
+};
 use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::persist::DirKvBlobStore;
-use rs_matter::dm::{endpoints, Async, DataModel, Dataver, Endpoint, Node};
-use rs_matter::error::Error;
+use rs_matter::dm::{
+    endpoints, Async, Cluster, Dataver, DeviceType, Endpoint, EndptId, Handler, HandlerContext,
+    InvokeContext, InvokeReply, LifecycleOp, MatchContext, Node, NonBlockingHandler, ReadContext,
+    ReadReply, WriteContext,
+};
+use rs_matter::error::{Error, ErrorCode};
 use rs_matter::stack::eth::PreexistingEthernet;
 use rs_matter::stack::net::std::StdNetStack;
 use rs_matter::stack::tcp::NoTcp;
 use rs_matter::transport::network::mdns::builtin::BuiltinMdns;
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::sync::MaybeSend;
 use rs_matter::utils::timers::{Duration, Timer};
-use rs_matter::{clusters, devices, root_endpoint, stack::MatterStack};
+use rs_matter::{root_endpoint, stack::MatterStack};
+use serde_json::Value;
 use static_cell::StaticCell;
 
 use crate::config::{glob_match, Config, MatterConfig};
-use crate::entities::{Entities, EntityState};
+use crate::entities::{Entities, Entity, EntityState};
 
-/// Bump-allocator size handed to `MatterStack<'_, B, ..>`. `drivers.rs:71`
-/// uses the same value for its Ethernet stack.
-const BUMP_SIZE: usize = 64 * 1024;
-
-/// KV-store key of the OnOff cluster's non-volatile attributes (`OnOff`,
-/// `StartUpOnOff`). `VENDOR_KEYS_START` is `0x1000`
-/// (`rs-matter-dm-core-0.5.1/src/persist.rs:70`); the skeleton used `+0x10`.
-const ON_OFF_KV_KEY: u16 = rs_matter::persist::VENDOR_KEYS_START + 0x10;
+const BUMP_SIZE: usize = 96 * 1024;
+const KV_BASE: u16 = rs_matter::persist::VENDOR_KEYS_START;
 
 type EthMatterStack<'a> = MatterStack<'a, BUMP_SIZE, EthNetwork<'static>>;
-
 static DEVICE_STACK: StaticCell<EthMatterStack<'static>> = StaticCell::new();
-
-const NODE: Node<'static> = Node {
-    endpoints: &[
-        root_endpoint!(eth),
-        Endpoint::new(
-            1,
-            devices!(DEV_TYPE_ON_OFF_LIGHT),
-            clusters!(desc::DescHandler::CLUSTER, LightHooks::CLUSTER),
-        ),
-    ],
-};
+static ROOT_ENDPOINT: Endpoint<'static> = root_endpoint!(eth);
 
 // ---------------------------------------------------------------------------
-// The device logic behind the OnOff cluster
+// Endpoint ranges (set once before the node is built, read by the matchers)
 // ---------------------------------------------------------------------------
 
-/// Real `OnOffHooks` for one light, backed by the hearthwise entity registry.
-///
-/// Mirrors `on_off::test::TestOnOffDeviceLogic` (`on_off.rs:1343`, which is a
-/// plain `pub mod test`, not `#[cfg(test)]`-gated) but drives `Entities`
-/// instead of an internal `bool`.
-pub struct LightHooks {
-    entities: Arc<Entities>,
-    entity_id: String,
-    on_off: Mutex<bool>,
+static LIGHT_LO: AtomicU16 = AtomicU16::new(0);
+static LIGHT_HI: AtomicU16 = AtomicU16::new(0);
+static SWITCH_LO: AtomicU16 = AtomicU16::new(0);
+static SWITCH_HI: AtomicU16 = AtomicU16::new(0);
+static COVER_LO: AtomicU16 = AtomicU16::new(0);
+static COVER_HI: AtomicU16 = AtomicU16::new(0);
+
+fn in_range(e: EndptId, lo: &AtomicU16, hi: &AtomicU16) -> bool {
+    let (lo, hi) = (lo.load(Ordering::Relaxed), hi.load(Ordering::Relaxed));
+    hi > lo && e >= lo && e < hi
 }
 
-impl LightHooks {
-    pub fn new(entities: Arc<Entities>, entity_id: &str) -> Self {
+fn is_light(e: EndptId) -> bool {
+    in_range(e, &LIGHT_LO, &LIGHT_HI)
+}
+fn is_switch(e: EndptId) -> bool {
+    in_range(e, &SWITCH_LO, &SWITCH_HI)
+}
+fn is_cover(e: EndptId) -> bool {
+    in_range(e, &COVER_LO, &COVER_HI)
+}
+fn is_bridged(e: EndptId) -> bool {
+    is_light(e) || is_switch(e) || is_cover(e)
+}
+
+// ---------------------------------------------------------------------------
+// Entity -> Matter device
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Light,
+    Switch,
+    Cover,
+}
+
+struct Spec {
+    endpoint: EndptId,
+    entity_id: String,
+    name: String,
+    kind: Kind,
+}
+
+fn kind_of(entity: &Entity) -> Option<Kind> {
+    let domain = entity.id.split('.').next().unwrap_or("");
+    // Virtual switches are ramp triggers, not hardware.
+    if entity.id.starts_with("switch.virtual_") {
+        return None;
+    }
+    match domain {
+        "light" => Some(Kind::Light),
+        "switch" => Some(Kind::Switch),
+        "cover" => Some(Kind::Cover),
+        _ => None,
+    }
+}
+
+fn brightness_pct(entity: &Entity) -> u8 {
+    entity
+        .attributes
+        .get("brightness")
+        .and_then(Value::as_f64)
+        .map(|b| b.clamp(0.0, 100.0) as u8)
+        .unwrap_or(100)
+}
+
+fn pct_to_level(pct: u8) -> u8 {
+    ((pct as u16 * 254 + 50) / 100).clamp(1, 254) as u8
+}
+
+fn level_to_pct(level: u8) -> u8 {
+    ((level as u16 * 100 + 127) / 254).clamp(1, 100) as u8
+}
+
+fn cover_closed(entity: &Entity) -> bool {
+    !matches!(entity.state, EntityState::On)
+}
+
+// ---------------------------------------------------------------------------
+// Hooks: per light/switch endpoint, driving the entity registry
+// ---------------------------------------------------------------------------
+
+pub struct DeviceHooks {
+    entities: Arc<Entities>,
+    entity_id: String,
+    /// The first `set_on_off`/`set_device_level` is the handler restoring
+    /// persisted state at startup; it must not command the hardware.
+    initialized: AtomicBool,
+    last_on: Mutex<Option<bool>>,
+    last_level: Mutex<Option<u8>>,
+}
+
+impl DeviceHooks {
+    fn new(entities: Arc<Entities>, entity_id: &str) -> Self {
         Self {
             entities,
             entity_id: entity_id.to_string(),
-            on_off: Mutex::new(false),
+            initialized: AtomicBool::new(false),
+            last_on: Mutex::new(None),
+            last_level: Mutex::new(None),
         }
     }
 
-    /// Current logical state, read by the outbound mirror task.
-    pub fn is_on(&self) -> bool {
-        *self.on_off.lock().unwrap()
+    fn command(&self, value: &str) {
+        if !self.initialized.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(e) = self.entities.set(&self.entity_id, value) {
+            tracing::warn!(entity = %self.entity_id, "matter: command failed: {e}");
+        }
+    }
+
+    fn sample(&self) -> Option<(bool, u8)> {
+        let e = self.entities.get(&self.entity_id)?;
+        Some((matches!(e.state, EntityState::On), brightness_pct(&e)))
     }
 }
 
-impl OnOffHooks for LightHooks {
-    // Same cluster shape as the reference test logic: the `LT` (Lighting)
-    // feature, which gates GlobalSceneControl/OnTime/OffWaitTime/StartUpOnOff
-    // and the OffWithEffect/OnWithRecallGlobalScene/OnWithTimedOff commands.
-    const CLUSTER: rs_matter::dm::Cluster<'static> = on_off::FULL_CLUSTER
+impl OnOffHooks for DeviceHooks {
+    const CLUSTER: Cluster<'static> = on_off::FULL_CLUSTER
         .with_revision(6)
         .with_features(on_off::Feature::LIGHTING.bits())
         .with_attrs(rs_matter::with!(
@@ -127,81 +215,86 @@ impl OnOffHooks for LightHooks {
     const PERSIST_DELAY_MS: u32 = 0;
 
     fn set_on_off(&self, on: bool) {
-        *self.on_off.lock().unwrap() = on;
-        let value = if on { "on" } else { "off" };
-        if let Err(e) = self.entities.set(&self.entity_id, value) {
-            tracing::warn!(entity = %self.entity_id, "matter: failed to set entity state: {e}");
-        }
+        *self.last_on.lock().unwrap() = Some(on);
+        self.command(if on { "on" } else { "off" });
     }
 
-    async fn handle_off_with_effect(&self, _effect: on_off::EffectVariantEnum) {
-        // no effect
-    }
-}
+    async fn handle_off_with_effect(&self, _effect: on_off::EffectVariantEnum) {}
 
-// ---------------------------------------------------------------------------
-// Data model
-// ---------------------------------------------------------------------------
-
-fn data_model<'a, H: OnOffHooks>(
-    matter: &'a rs_matter::Matter<'a>,
-    mut rand: impl Rng + Copy,
-    on_off: &'a on_off::OnOffHandler<'a, H, NoLevelControl>,
-) -> impl DataModel + 'a {    (
-        NODE,
-        endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
-            .chain(
-                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-            )
-            .chain(
-                |e, c| e == 1 && c == H::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
-            ),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Outbound mirror: registry -> Matter
-// ---------------------------------------------------------------------------
-
-/// Poll the registry and push changes into the Matter `OnOff` attribute.
-///
-/// This is the `UserTask` of `run_eth`: the stack starts it once the
-/// operational interface is up and stops it when the interface goes down.
-struct MirrorTask {
-    entities: Arc<Entities>,
-    entity_id: String,
-    hooks: Arc<LightHooks>,
-}
-
-impl rs_matter::stack::UserTask for MirrorTask {
-    fn run<S, N>(
-        &mut self,
-        _net_stack: S,
-        _netif: N,
-    ) -> impl Future<Output = Result<(), Error>> + rs_matter::utils::sync::MaybeSend
-    where
-        S: rs_matter::stack::net::NetStack,
-        N: rs_matter::dm::clusters::gen_diag::NetifDiag
-            + rs_matter::dm::networks::NetChangeNotif,
-    {
+    fn run<F: Fn(on_off::OutOfBandMessage) + MaybeSend>(
+        &self,
+        notify: F,
+    ) -> impl Future<Output = ()> + MaybeSend {
         async move {
             let mut last: Option<bool> = None;
             loop {
                 Timer::after(Duration::from_millis(500)).await;
-                let on = match self.entities.get(&self.entity_id) {
-                    Some(e) => matches!(e.state, EntityState::On),
-                    None => false,
+                let Some((on, _)) = self.sample() else {
+                    continue;
                 };
                 if last != Some(on) {
                     last = Some(on);
-                    // The handler owns and persists the attribute; pushing the
-                    // value through the hooks keeps the device state in sync
-                    // with whatever the rest of hearthwise did to the entity.
-                    self.hooks.set_on_off(on);
+                    *self.last_on.lock().unwrap() = Some(on);
+                    notify(on_off::OutOfBandMessage::Update(on));
+                }
+            }
+        }
+    }
+}
+
+impl LevelControlHooks for DeviceHooks {
+    const MIN_LEVEL: u8 = 1;
+    const MAX_LEVEL: u8 = 254;
+    const FASTEST_RATE: u8 = 50;
+    // Mirrors the crate's own passed-validate test logic (ON_OFF feature only;
+    // LIGHTING would additionally mandate RemainingTime/StartUpCurrentLevel).
+    const CLUSTER: Cluster<'static> = lc::FULL_CLUSTER
+        .with_revision(6)
+        .with_features(lc::Feature::ON_OFF.bits())
+        .with_attrs(rs_matter::with!(
+            required;
+            lc::AttributeId::CurrentLevel
+                | lc::AttributeId::MinLevel
+                | lc::AttributeId::MaxLevel
+                | lc::AttributeId::OnLevel
+                | lc::AttributeId::Options
+        ))
+        .with_cmds(rs_matter::with!(
+            lc::CommandId::MoveToLevel
+                | lc::CommandId::Move
+                | lc::CommandId::Step
+                | lc::CommandId::Stop
+                | lc::CommandId::MoveToLevelWithOnOff
+                | lc::CommandId::MoveWithOnOff
+                | lc::CommandId::StepWithOnOff
+                | lc::CommandId::StopWithOnOff
+        ));
+
+    const CURRENT_LEVEL: Option<u8> = Some(254);
+    const PERSIST_DELAY_MS: u32 = 0;
+
+    fn set_device_level(&self, level: u8) -> Result<Option<u8>, ()> {
+        *self.last_level.lock().unwrap() = Some(level);
+        self.command(&level_to_pct(level).to_string());
+        Ok(Some(level))
+    }
+
+    fn run<F: Fn(lc::OutOfBandMessage) + MaybeSend>(
+        &self,
+        notify: F,
+    ) -> impl Future<Output = ()> + MaybeSend {
+        async move {
+            let mut last: Option<u8> = None;
+            loop {
+                Timer::after(Duration::from_millis(500)).await;
+                let Some((_, pct)) = self.sample() else {
+                    continue;
+                };
+                let level = pct_to_level(pct);
+                if last != Some(level) {
+                    last = Some(level);
+                    *self.last_level.lock().unwrap() = Some(level);
+                    notify(lc::OutOfBandMessage::Update(level));
                 }
             }
         }
@@ -209,31 +302,407 @@ impl rs_matter::stack::UserTask for MirrorTask {
 }
 
 // ---------------------------------------------------------------------------
+// Handler bank
+// ---------------------------------------------------------------------------
+
+struct HandlerBank<H> {
+    slots: Vec<(EndptId, H)>,
+}
+
+impl<H> HandlerBank<H> {
+    fn new(slots: Vec<(EndptId, H)>) -> Self {
+        Self { slots }
+    }
+
+    fn find(&self, endpoint: Option<EndptId>) -> Option<&H> {
+        let e = endpoint?;
+        self.slots.iter().find(|(id, _)| *id == e).map(|(_, h)| h)
+    }
+}
+
+impl<H: Handler> Handler for HandlerBank<H> {
+    fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
+        match self.find(ctx.endpt()) {
+            Some(h) => h.read(ctx, reply),
+            None => Err(ErrorCode::EndpointNotFound.into()),
+        }
+    }
+
+    fn write(&self, ctx: impl WriteContext) -> Result<(), Error> {
+        match self.find(ctx.endpt()) {
+            Some(h) => h.write(ctx),
+            None => Err(ErrorCode::EndpointNotFound.into()),
+        }
+    }
+
+    fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), Error> {
+        match self.find(ctx.endpt()) {
+            Some(h) => h.invoke(ctx, reply),
+            None => Err(ErrorCode::EndpointNotFound.into()),
+        }
+    }
+
+    fn bump_dataver(&self, ctx: impl MatchContext) {
+        for (_, h) in &self.slots {
+            h.bump_dataver(&ctx);
+        }
+    }
+
+    fn lifecycle(&self, ctx: impl HandlerContext, op: LifecycleOp) -> Result<(), Error> {
+        for (_, h) in &self.slots {
+            h.lifecycle(&ctx, op)?;
+        }
+        Ok(())
+    }
+
+    fn run(&self, ctx: impl HandlerContext) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        async move {
+            // All slots produce the same opaque future type, so no trait objects.
+            let mut futs = Vec::with_capacity(self.slots.len());
+            for (_, h) in &self.slots {
+                futs.push(Some(Box::pin(h.run(&ctx))));
+            }
+            if futs.is_empty() {
+                return core::future::pending::<Result<(), Error>>().await;
+            }
+            core::future::poll_fn(move |cx| {
+                let mut all_done = true;
+                for slot in futs.iter_mut() {
+                    let Some(f) = slot.as_mut() else { continue };
+                    match f.as_mut().poll(cx) {
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => *slot = None,
+                        Poll::Pending => all_done = false,
+                    }
+                }
+                if all_done {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+}
+
+impl<H: Handler> NonBlockingHandler for HandlerBank<H> {}
+
+// ---------------------------------------------------------------------------
+// Bridged Device Basic Information (0x0039) — one handler for all endpoints
+// ---------------------------------------------------------------------------
+
+struct BasicInfoHandler {
+    dataver: Dataver,
+    entries: Vec<(EndptId, String)>,
+}
+
+impl BasicInfoHandler {
+    fn name(&self, endpoint: Option<EndptId>) -> &str {
+        self.entries
+            .iter()
+            .find(|(id, _)| Some(*id) == endpoint)
+            .map(|(_, n)| n.as_str())
+            .unwrap_or("Hearthwise")
+    }
+}
+
+impl bdbih::ClusterHandler for BasicInfoHandler {
+    const CLUSTER: Cluster<'static> = bdbih::FULL_CLUSTER
+        .with_attrs(rs_matter::with!(
+            required;
+            bdbih::AttributeId::Reachable
+                | bdbih::AttributeId::NodeLabel
+                | bdbih::AttributeId::VendorName
+                | bdbih::AttributeId::ProductName
+                | bdbih::AttributeId::SerialNumber
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn reachable(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(true)
+    }
+
+    fn vendor_name<P: rs_matter::tlv::TLVBuilderParent>(
+        &self,
+        _ctx: impl ReadContext,
+        out: rs_matter::tlv::Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set("Hearthwise")?)
+    }
+
+    fn product_name<P: rs_matter::tlv::TLVBuilderParent>(
+        &self,
+        _ctx: impl ReadContext,
+        out: rs_matter::tlv::Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set("Hearthwise Bridge")?)
+    }
+
+    fn node_label<P: rs_matter::tlv::TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: rs_matter::tlv::Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set(self.name(ctx.endpt()))?)
+    }
+
+    fn serial_number<P: rs_matter::tlv::TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: rs_matter::tlv::Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set(self.name(ctx.endpt()))?)
+    }
+
+    fn handle_keep_active(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: bdbih::KeepActiveRequest<'_>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window Covering (0x0202) — Pattern A handler per cover endpoint
+// ---------------------------------------------------------------------------
+
+struct CoverHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    entity_id: String,
+}
+
+impl CoverHandler {
+    fn closed(&self) -> bool {
+        self.entities
+            .get(&self.entity_id)
+            .map(|e| cover_closed(&e))
+            .unwrap_or(true)
+    }
+}
+
+impl wc::ClusterHandler for CoverHandler {
+    const CLUSTER: Cluster<'static> = wc::FULL_CLUSTER
+        .with_revision(8)
+        .with_features(
+            wc::Feature::LIFT.bits()
+                | wc::Feature::POSITION_AWARE_LIFT.bits()
+                | wc::Feature::ABSOLUTE_POSITION.bits(),
+        )
+        .with_attrs(rs_matter::with!(
+            required;
+            wc::AttributeId::Type
+                | wc::AttributeId::ConfigStatus
+                | wc::AttributeId::OperationalStatus
+                | wc::AttributeId::EndProductType
+                | wc::AttributeId::CurrentPositionLiftPercentage
+                | wc::AttributeId::TargetPositionLiftPercent100ths
+                | wc::AttributeId::Mode
+        ))
+        .with_cmds(rs_matter::with!(
+            wc::CommandId::UpOrOpen
+                | wc::CommandId::DownOrClose
+                | wc::CommandId::StopMotion
+                | wc::CommandId::GoToLiftPercentage
+        ));
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn r#type(&self, _ctx: impl ReadContext) -> Result<wc::Type, Error> {
+        Ok(wc::Type::RollerShade)
+    }
+
+    fn config_status(&self, _ctx: impl ReadContext) -> Result<wc::ConfigStatus, Error> {
+        Ok(wc::ConfigStatus::OPERATIONAL | wc::ConfigStatus::LIFT_POSITION_AWARE)
+    }
+
+    fn operational_status(&self, _ctx: impl ReadContext) -> Result<wc::OperationalStatus, Error> {
+        Ok(wc::OperationalStatus::empty())
+    }
+
+    fn end_product_type(&self, _ctx: impl ReadContext) -> Result<wc::EndProductType, Error> {
+        Ok(wc::EndProductType::RollerShutter)
+    }
+
+    fn mode(&self, _ctx: impl ReadContext) -> Result<wc::Mode, Error> {
+        Ok(wc::Mode::empty())
+    }
+
+    fn set_mode(&self, _ctx: impl WriteContext, _value: wc::Mode) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn current_position_lift_percentage(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<rs_matter::im::Percent>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(if self.closed() { 100 } else { 0 }))
+    }
+
+    fn target_position_lift_percent_100_ths(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<rs_matter::im::Percent100ths>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(if self.closed() { 10_000 } else { 0 }))
+    }
+
+    fn handle_up_or_open(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        self.entities
+            .set(&self.entity_id, "open")
+            .map_err(|_| ErrorCode::Failure)?;
+        self.dataver.changed();
+        Ok(())
+    }
+
+    fn handle_down_or_close(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        self.entities
+            .set(&self.entity_id, "closed")
+            .map_err(|_| ErrorCode::Failure)?;
+        self.dataver.changed();
+        Ok(())
+    }
+
+    fn handle_stop_motion(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        let _ = self.entities.set(&self.entity_id, "stop");
+        Ok(())
+    }
+
+    fn handle_go_to_lift_value(
+        &self,
+        _ctx: impl InvokeContext,
+        request: wc::GoToLiftValueRequest<'_>,
+    ) -> Result<(), Error> {
+        let pct = if request.lift_value().unwrap_or(0) >= 5000 { 100 } else { 0 };
+        self.entities
+            .set(&self.entity_id, if pct >= 50 { "closed" } else { "open" })
+            .map_err(|_| ErrorCode::Failure)?;
+        Ok(())
+    }
+
+    fn handle_go_to_tilt_value(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: wc::GoToTiltValueRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::InvalidCommand.into())
+    }
+
+    fn handle_go_to_tilt_percentage(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: wc::GoToTiltPercentageRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::InvalidCommand.into())
+    }
+
+    fn handle_go_to_lift_percentage(
+        &self,
+        _ctx: impl InvokeContext,
+        request: wc::GoToLiftPercentageRequest<'_>,
+    ) -> Result<(), Error> {
+        let pct = request
+            .lift_percent_100_ths_value()
+            .map(|v| v / 100)
+            .unwrap_or(100);
+        let value = if pct >= 50 { "closed" } else { "open" };
+        self.entities
+            .set(&self.entity_id, value)
+            .map_err(|_| ErrorCode::Failure)?;
+        Ok(())
+    }
+
+    fn run(&self, ctx: impl HandlerContext) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        async move {
+            let mut last = self.closed();
+            loop {
+                Timer::after(Duration::from_millis(500)).await;
+                let now = self.closed();
+                if now != last {
+                    last = now;
+                    self.dataver.changed();
+                    ctx.notify_attr_changed(
+                        self.endpoint,
+                        <Self as wc::ClusterHandler>::CLUSTER.id,
+                        wc::AttributeId::CurrentPositionLiftPercentage as u32,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node construction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct NoParts;
+impl PartsMatcher for NoParts {
+    fn matches(&self, _our_endpoint: EndptId, _endpoint: EndptId) -> bool {
+        false
+    }
+}
+static NO_PARTS: NoParts = NoParts;
+
+static AGG_TYPES: [DeviceType; 1] = [DEV_TYPE_AGGREGATOR];
+static LIGHT_TYPES: [DeviceType; 2] = [DEV_TYPE_DIMMABLE_LIGHT, DEV_TYPE_BRIDGED_NODE];
+static SWITCH_TYPES: [DeviceType; 2] = [DEV_TYPE_ON_OFF_PLUG_IN_UNIT, DEV_TYPE_BRIDGED_NODE];
+static COVER_TYPES: [DeviceType; 2] = [DEV_TYPE_WINDOW_COVERING, DEV_TYPE_BRIDGED_NODE];
+
+fn device_types(kind: Kind) -> &'static [DeviceType] {
+    match kind {
+        Kind::Light => &LIGHT_TYPES,
+        Kind::Switch => &SWITCH_TYPES,
+        Kind::Cover => &COVER_TYPES,
+    }
+}
+
+fn endpoint_clusters(kind: Kind) -> Vec<Cluster<'static>> {
+    let mut v = vec![DescHandler::CLUSTER, bdbih::FULL_CLUSTER];
+    match kind {
+        Kind::Light => {
+            v.push(on_off::FULL_CLUSTER);
+            v.push(lc::FULL_CLUSTER);
+        }
+        Kind::Switch => v.push(on_off::FULL_CLUSTER),
+        Kind::Cover => v.push(wc::FULL_CLUSTER),
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Live run of the Matter stack. Blocks; meant to be called from the bridge
-/// thread, never from the tokio runtime.
 fn run_bridge(
     config: &MatterConfig,
-    data_dir: PathBuf,
+    data_dir: std::path::PathBuf,
     entities: Arc<Entities>,
-    entity_id: String,
+    specs: Vec<Spec>,
 ) -> Result<(), String> {
     let kv_dir = data_dir.join("matter");
-    if let Err(e) = std::fs::create_dir_all(&kv_dir) {
-        return Err(format!("creating matter kv dir {}: {e}", kv_dir.display()));
-    }
+    std::fs::create_dir_all(&kv_dir).map_err(|e| format!("creating {}: {e}", kv_dir.display()))?;
 
-    let hooks = Arc::new(LightHooks::new(entities.clone(), &entity_id));
-
-    // --- crypto + randomness -------------------------------------------------
-    // `test_only_crypto()` is what `drivers.rs` and `commissioning.rs` use for
-    // bring-up. It is NOT secure: real crypto is an explicit follow-up.
     let crypto = test_only_crypto();
     let mut rand = crypto.rand().map_err(|e: Error| e.to_string())?;
 
-    // --- the stack, statically allocated ------------------------------------
     let stack = DEVICE_STACK
         .uninit()
         .init_with(EthMatterStack::init_with_port(
@@ -243,103 +712,238 @@ fn run_bridge(
             config.port,
         ));
 
-    let on_off_handler = on_off::OnOffHandler::new_standalone(
-        Dataver::new_rand(&mut rand),
-        1,
-        ON_OFF_KV_KEY,
-        &*hooks,
+    let mut endpoints_vec: Vec<Endpoint<'static>> = vec![ROOT_ENDPOINT.clone()];
+    let mut info_entries: Vec<(EndptId, String)> = Vec::new();
+
+    let mut lights: Vec<(EndptId, on_off::HandlerAdaptor<&'static on_off::OnOffHandler<'static, DeviceHooks, DeviceHooks>>)> = Vec::new();
+    let mut levels: Vec<(EndptId, lc::HandlerAdaptor<&'static LevelControlHandler<'static, DeviceHooks, DeviceHooks>>)> = Vec::new();
+    let mut switches: Vec<(EndptId, on_off::HandlerAdaptor<&'static on_off::OnOffHandler<'static, DeviceHooks, NoLevelControl>>)> = Vec::new();
+    let mut covers: Vec<(EndptId, wc::HandlerAdaptor<CoverHandler>)> = Vec::new();
+
+    // Aggregator endpoint.
+    {
+        let clusters: &'static [Cluster<'static>] =
+            Box::leak(vec![DescHandler::CLUSTER].into_boxed_slice());
+        endpoints_vec.push(Endpoint::new(1, &AGG_TYPES, clusters));
+    }
+
+    let (mut l_lo, mut l_hi) = (u16::MAX, 0u16);
+    let (mut s_lo, mut s_hi) = (u16::MAX, 0u16);
+    let (mut c_lo, mut c_hi) = (u16::MAX, 0u16);
+    for s in &specs {
+        match s.kind {
+            Kind::Light => {
+                l_lo = l_lo.min(s.endpoint);
+                l_hi = l_hi.max(s.endpoint + 1);
+            }
+            Kind::Switch => {
+                s_lo = s_lo.min(s.endpoint);
+                s_hi = s_hi.max(s.endpoint + 1);
+            }
+            Kind::Cover => {
+                c_lo = c_lo.min(s.endpoint);
+                c_hi = c_hi.max(s.endpoint + 1);
+            }
+        }
+    }
+    let clean = |v: u16| if v == u16::MAX { 0 } else { v };
+    LIGHT_LO.store(clean(l_lo), Ordering::SeqCst);
+    LIGHT_HI.store(l_hi, Ordering::SeqCst);
+    SWITCH_LO.store(clean(s_lo), Ordering::SeqCst);
+    SWITCH_HI.store(s_hi, Ordering::SeqCst);
+    COVER_LO.store(clean(c_lo), Ordering::SeqCst);
+    COVER_HI.store(c_hi, Ordering::SeqCst);
+
+    for spec in &specs {
+        let ep = spec.endpoint;
+        let clusters = endpoint_clusters(spec.kind);
+        let clusters: &'static [Cluster<'static>] = Box::leak(clusters.into_boxed_slice());
+        endpoints_vec.push(Endpoint::new(ep, device_types(spec.kind), clusters));
+        info_entries.push((ep, spec.name.clone()));
+
+        match spec.kind {
+            Kind::Light => {
+                let on_off: &'static on_off::OnOffHandler<'static, DeviceHooks, DeviceHooks> =
+                    Box::leak(Box::new(on_off::OnOffHandler::new(
+                        Dataver::new_rand(&mut rand),
+                        ep,
+                        KV_BASE + ep * 4,
+                        DeviceHooks::new(entities.clone(), &spec.entity_id),
+                    )));
+                let level: &'static LevelControlHandler<'static, DeviceHooks, DeviceHooks> =
+                    Box::leak(Box::new(LevelControlHandler::new(
+                        Dataver::new_rand(&mut rand),
+                        ep,
+                        KV_BASE + ep * 4 + 1,
+                        DeviceHooks::new(entities.clone(), &spec.entity_id),
+                    )));
+                on_off.init(Some(level));
+                level.init(Some(on_off));
+                lights.push((ep, on_off::HandlerAdaptor(on_off)));
+                levels.push((ep, lc::HandlerAdaptor(level)));
+            }
+            Kind::Switch => {
+                let on_off: &'static on_off::OnOffHandler<'static, DeviceHooks, NoLevelControl> =
+                    Box::leak(Box::new(on_off::OnOffHandler::new_standalone(
+                        Dataver::new_rand(&mut rand),
+                        ep,
+                        KV_BASE + ep * 4 + 2,
+                        DeviceHooks::new(entities.clone(), &spec.entity_id),
+                    )));
+                switches.push((ep, on_off::HandlerAdaptor(on_off)));
+            }
+            Kind::Cover => {
+                covers.push((
+                    ep,
+                    wc::HandlerAdaptor(CoverHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        entity_id: spec.entity_id.clone(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    let endpoints: &'static [Endpoint<'static>] = Box::leak(endpoints_vec.into_boxed_slice());
+    let node = Node::new(endpoints);
+
+    let light_bank = HandlerBank::new(lights);
+    let level_bank = HandlerBank::new(levels);
+    let switch_bank = HandlerBank::new(switches);
+    let cover_bank = HandlerBank::new(covers);
+    let basic_info = bdbih::HandlerAdaptor(BasicInfoHandler {
+        dataver: Dataver::new_rand(&mut rand),
+        entries: info_entries,
+    });
+
+    let agg_desc = DescHandler::new_aggregator(Dataver::new_rand(&mut rand));
+    let bridged_desc = DescHandler::new_matching(Dataver::new_rand(&mut rand), &NO_PARTS);
+
+    let handler = (
+        node,
+        endpoints::EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(stack.matter(), rand)
+            .chain(|e, c| e == 1 && c == 3, Async(agg_desc.adapt()))
+            .chain(
+                |e, c| is_bridged(e) && c == 3,
+                Async(bridged_desc.adapt()),
+            )
+            .chain(|e, c| is_bridged(e) && c == 57, Async(basic_info))
+            .chain(|e, c| is_light(e) && c == 6, Async(light_bank))
+            .chain(|e, c| is_light(e) && c == 8, Async(level_bank))
+            .chain(|e, c| is_switch(e) && c == 6, Async(switch_bank))
+            .chain(|e, c| is_cover(e) && c == 258, Async(cover_bank)),
     );
 
-    // --- KV: real on-disk store so fabric creds survive a container recreate -
     let mut kv_store = DirKvBlobStore::new(kv_dir.clone());
-
-    // `KvBlobStore::load`/`store` take `&mut self`, and the only blanket impls
-    // are for `&mut T` and `&mut dyn KvBlobStore` — not `&T` — so hand the
-    // store over by mutable reference.
     futures_lite::future::block_on(stack.startup(&crypto, &mut kv_store))
         .map_err(|e| format!("stack startup: {e}"))?;
-
     let kv = stack.kv(kv_store);
-
-    let handler = data_model(stack.matter(), rand, &on_off_handler);
 
     let net_stack = StdNetStack::<NoTcp>::new();
     let driver = PreexistingEthernet::new(net_stack, SysNetifs, &(), BuiltinMdns::new());
 
-    let mirror = MirrorTask {
-        entities,
-        entity_id,
-        hooks: Arc::clone(&hooks),
-    };
-
     tracing::info!(
         port = config.port,
         kv_dir = %kv_dir.display(),
-        discriminator = config.discriminator,
-        "matter: running stack on Ethernet (BuiltinMdns, test_only_crypto)"
+        devices = specs.len(),
+        "matter: running multi-endpoint bridge (BuiltinMdns, test_only_crypto)"
     );
 
-    futures_lite::future::block_on(stack.run_eth(driver, &crypto, handler, kv, mirror))
+    futures_lite::future::block_on(stack.run_eth(driver, &crypto, handler, kv, NoUserTask))
         .map_err(|e| format!("run_eth: {e}"))?;
-
     Ok(())
+}
+
+struct NoUserTask;
+impl rs_matter::stack::UserTask for NoUserTask {
+    fn run<S, N>(
+        &mut self,
+        _net_stack: S,
+        _netif: N,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend
+    where
+        S: rs_matter::stack::net::NetStack,
+        N: rs_matter::dm::clusters::gen_diag::NetifDiag + rs_matter::dm::networks::NetChangeNotif,
+    {
+        core::future::pending()
+    }
 }
 
 /// Handle to the running bridge thread.
 pub struct MatterBridge {
-    pub entity_id: String,
+    pub devices: usize,
     pub port: u16,
-    /// Kept so the handle owns the thread; `serve` never joins it (a Matter
-    /// stack that exits is fatal for the bridge, not for the process).
     #[allow(dead_code)]
     joiner: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Block until an entity matching the expose list shows up in the registry.
-///
-/// The entity registry is in-memory only and is filled asynchronously (MQTT
-/// discovery arrives after startup), so a one-shot check in `main` would find
-/// nothing and never start the bridge. Waiting here — on the bridge thread, not
-/// on tokio — keeps `serve` non-blocking and gives the first entity to expose.
-fn wait_for_entity(entities: &Entities, expose: &[String], max_devices: u16) -> Option<String> {
+/// Wait until at least one exposed entity exists and the set has been stable
+/// for a few seconds (MQTT discovery arrives after startup).
+fn wait_for_specs(entities: &Entities, expose: &[String], max_devices: u16) -> Vec<Spec> {
     let started = std::time::Instant::now();
+    let mut last_ids: Vec<String> = Vec::new();
+    let mut stable_since: Option<std::time::Instant> = None;
     loop {
-        let matches: Vec<String> = entities
+        let mut ids: Vec<String> = entities
             .list()
             .into_iter()
             .filter(|e| expose.iter().any(|p| glob_match(p, &e.id)))
+            .filter(|e| kind_of(e).is_some())
             .map(|e| e.id)
             .collect();
-        if !matches.is_empty() {
-            if matches.len() > max_devices as usize {
-                tracing::warn!(
-                    total = matches.len(),
-                    max_devices,
-                    "matter: more exposed entities than the cap; exposing the first only"
-                );
+        ids.sort();
+
+        if !ids.is_empty() && ids == last_ids {
+            let since = *stable_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > std::time::Duration::from_secs(3) {
+                return build_specs(entities, &ids, max_devices);
             }
-            return matches.into_iter().next();
+        } else {
+            last_ids = ids;
+            stable_since = None;
         }
+
         if started.elapsed() > WAIT_FOR_ENTITY {
-            return None;
+            return if last_ids.is_empty() {
+                Vec::new()
+            } else {
+                build_specs(entities, &last_ids, max_devices)
+            };
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
-/// How long to wait for an exposed entity to appear before giving up.
-/// The bridge thread blocks here; the tokio runtime is untouched.
+fn build_specs(entities: &Entities, ids: &[String], max_devices: u16) -> Vec<Spec> {
+    let mut out = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        if i >= max_devices as usize {
+            tracing::warn!(
+                cap = max_devices,
+                dropped = ids.len() - i,
+                "matter: device cap reached"
+            );
+            break;
+        }
+        let Some(e) = entities.get(id) else { continue };
+        let Some(kind) = kind_of(&e) else { continue };
+        out.push(Spec {
+            endpoint: 2 + i as u16,
+            entity_id: id.clone(),
+            name: e.display_name.clone(),
+            kind,
+        });
+    }
+    out
+}
+
 const WAIT_FOR_ENTITY: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Start the Matter bridge on its own OS thread with a 16 MiB stack.
-///
-/// Returns immediately. The thread waits for the first exposed entity, then
-/// runs the stack to completion. A fatal error is logged by the thread; the
-/// process keeps running with the rest of hearthwise.
-pub fn start_matter_bridge(
-    config: &Config,
-    entities: Arc<Entities>,
-) -> Result<MatterBridge, String> {
+pub fn start_matter_bridge(config: &Config, entities: Arc<Entities>) -> Result<MatterBridge, String> {
     if !config.matter.enabled {
         return Err("matter bridge is disabled".to_string());
     }
@@ -353,16 +957,18 @@ pub fn start_matter_bridge(
     let joiner = std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            let Some(entity_id) = wait_for_entity(&entities, &expose, max_devices) else {
+            let specs = wait_for_specs(&entities, &expose, max_devices);
+            if specs.is_empty() {
                 tracing::warn!(
                     ?expose,
-                    timeout_secs = WAIT_FOR_ENTITY.as_secs(),
-                    "matter: no exposed entity appeared in time; bridge not started"
+                    "matter: no exposed entities appeared; bridge not started"
                 );
                 return;
-            };
-            tracing::info!(%entity_id, "matter: exposed entity found");
-            match run_bridge(&cfg, data_dir, entities, entity_id.clone()) {
+            }
+            for s in &specs {
+                tracing::info!(endpoint = s.endpoint, entity = %s.entity_id, kind = ?s.kind, "matter: bridged");
+            }
+            match run_bridge(&cfg, data_dir, entities, specs) {
                 Ok(()) => tracing::info!("matter: bridge exited cleanly"),
                 Err(e) => tracing::error!("matter: bridge failed: {e}"),
             }
@@ -370,8 +976,63 @@ pub fn start_matter_bridge(
         .map_err(|e| format!("spawning matter bridge thread: {e}"))?;
 
     Ok(MatterBridge {
-        entity_id: String::new(),
+        devices: 0,
         port,
         joiner: Some(joiner),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ent(id: &str, state: EntityState, brightness: Option<f64>) -> Entity {
+        Entity {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            platform: crate::entities::EntityPlatform::Mqtt,
+            state,
+            attributes: match brightness {
+                Some(b) => serde_json::json!({ "brightness": b }),
+                None => serde_json::json!({}),
+            },
+            device_id: None,
+            room: None,
+            unit: None,
+            updated_at: String::new(),
+            topic_path: None,
+        }
+    }
+
+    #[test]
+    fn kinds_map_by_domain_and_skip_virtual_switches() {
+        assert_eq!(kind_of(&ent("light.hall", EntityState::On, None)), Some(Kind::Light));
+        assert_eq!(kind_of(&ent("switch.porch", EntityState::Off, None)), Some(Kind::Switch));
+        assert_eq!(kind_of(&ent("cover.garage", EntityState::On, None)), Some(Kind::Cover));
+        assert_eq!(kind_of(&ent("sensor.power", EntityState::On, None)), None);
+        assert_eq!(kind_of(&ent("switch.virtual_kids_room_sunrise", EntityState::Off, None)), None);
+    }
+
+    #[test]
+    fn level_and_percent_round_trip() {
+        assert_eq!(pct_to_level(100), 254);
+        assert_eq!(pct_to_level(0), 1);
+        assert_eq!(level_to_pct(254), 100);
+        assert_eq!(level_to_pct(1), 1);
+        assert_eq!(level_to_pct(pct_to_level(55)), 55);
+    }
+
+    #[test]
+    fn brightness_reads_the_attribute_and_defaults_to_full() {
+        assert_eq!(brightness_pct(&ent("light.a", EntityState::On, Some(42.0))), 42);
+        assert_eq!(brightness_pct(&ent("light.a", EntityState::On, None)), 100);
+        assert_eq!(brightness_pct(&ent("light.a", EntityState::On, Some(250.0))), 100);
+    }
+
+    #[test]
+    fn covers_are_closed_unless_on() {
+        assert!(cover_closed(&ent("cover.a", EntityState::Off, None)));
+        assert!(!cover_closed(&ent("cover.a", EntityState::On, None)));
+        assert!(cover_closed(&ent("cover.a", EntityState::Unknown, None)));
+    }
 }
