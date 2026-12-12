@@ -826,9 +826,9 @@ fn run_bridge(
         endpoints::EthSysHandlerBuilder::new()
             .netif_diag(&SysNetifs)
             .build(stack.matter(), rand)
-            .chain(|e, c| e == 1 && c == 3, Async(agg_desc.adapt()))
+            .chain(|e, c| e == 1 && c == 29, Async(agg_desc.adapt()))
             .chain(
-                |e, c| is_bridged(e) && c == 3,
+                |e, c| is_bridged(e) && c == 29,
                 Async(bridged_desc.adapt()),
             )
             .chain(|e, c| is_bridged(e) && c == 57, Async(basic_info))
@@ -1027,6 +1027,35 @@ mod tests {
         assert_eq!(brightness_pct(&ent("light.a", EntityState::On, Some(42.0))), 42);
         assert_eq!(brightness_pct(&ent("light.a", EntityState::On, None)), 100);
         assert_eq!(brightness_pct(&ent("light.a", EntityState::On, Some(250.0))), 100);
+    }
+
+    #[test]
+    fn bridged_endpoints_advertise_the_application_type_first() {
+        for (kind, app, name) in [
+            (Kind::Light, DEV_TYPE_DIMMABLE_LIGHT, "dimmable light"),
+            (Kind::Switch, DEV_TYPE_ON_OFF_PLUG_IN_UNIT, "plug-in unit"),
+            (Kind::Cover, DEV_TYPE_WINDOW_COVERING, "window covering"),
+        ] {
+            let types = device_types(kind);
+            assert_eq!(types.len(), 2, "{name}");
+            assert_eq!(types[0].dtype, app.dtype, "{name}: application type first");
+            assert_eq!(types[1].dtype, DEV_TYPE_BRIDGED_NODE.dtype, "{name}: bridged node");
+        }
+    }
+
+    #[test]
+    fn every_bridged_endpoint_carries_descriptor_and_basic_info() {
+        for kind in [Kind::Light, Kind::Switch, Kind::Cover] {
+            let ids: Vec<_> = endpoint_clusters(kind).iter().map(|c| c.id).collect();
+            assert!(ids.contains(&29), "Descriptor missing for {kind:?}");
+            assert!(ids.contains(&57), "BridgedDeviceBasicInformation missing for {kind:?}");
+        }
+        assert_eq!(
+            endpoint_clusters(Kind::Light).iter().filter(|c| c.id == 6 || c.id == 8).count(),
+            2
+        );
+        assert!(endpoint_clusters(Kind::Cover).iter().any(|c| c.id == 258));
+        assert!(!endpoint_clusters(Kind::Switch).iter().any(|c| c.id == 258));
     }
 
     #[test]
