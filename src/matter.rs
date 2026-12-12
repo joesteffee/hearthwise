@@ -507,6 +507,8 @@ impl wc::ClusterHandler for CoverHandler {
                 | wc::AttributeId::OperationalStatus
                 | wc::AttributeId::EndProductType
                 | wc::AttributeId::CurrentPositionLiftPercentage
+                | wc::AttributeId::CurrentPositionLiftPercent100ths
+                | wc::AttributeId::CurrentPositionLift
                 | wc::AttributeId::TargetPositionLiftPercent100ths
                 | wc::AttributeId::Mode
         ))
@@ -554,6 +556,28 @@ impl wc::ClusterHandler for CoverHandler {
         _ctx: impl ReadContext,
     ) -> Result<rs_matter::tlv::Nullable<rs_matter::im::Percent>, Error> {
         Ok(rs_matter::tlv::Nullable::some(if self.closed() { 100 } else { 0 }))
+    }
+
+    fn current_position_lift(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<u16>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(if self.closed() {
+            u16::MAX
+        } else {
+            0
+        }))
+    }
+
+    fn current_position_lift_percent_100_ths(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<rs_matter::im::Percent100ths>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(if self.closed() {
+            10_000
+        } else {
+            0
+        }))
     }
 
     fn target_position_lift_percent_100_ths(
@@ -637,10 +661,9 @@ impl wc::ClusterHandler for CoverHandler {
                 if now != last {
                     last = now;
                     self.dataver.changed();
-                    ctx.notify_attr_changed(
+                    ctx.notify_cluster_changed(
                         self.endpoint,
                         <Self as wc::ClusterHandler>::CLUSTER.id,
-                        wc::AttributeId::CurrentPositionLiftPercentage as u32,
                     );
                 }
             }
@@ -675,14 +698,19 @@ fn device_types(kind: Kind) -> &'static [DeviceType] {
 }
 
 fn endpoint_clusters(kind: Kind) -> Vec<Cluster<'static>> {
-    let mut v = vec![DescHandler::CLUSTER, bdbih::FULL_CLUSTER];
+    // Advertise each handler's *actual* cluster shape, so Descriptor::AttributeList
+    // matches what reads can answer.
+    let mut v = vec![
+        DescHandler::CLUSTER,
+        <BasicInfoHandler as bdbih::ClusterHandler>::CLUSTER,
+    ];
     match kind {
         Kind::Light => {
-            v.push(on_off::FULL_CLUSTER);
-            v.push(lc::FULL_CLUSTER);
+            v.push(<DeviceHooks as OnOffHooks>::CLUSTER);
+            v.push(<DeviceHooks as LevelControlHooks>::CLUSTER);
         }
-        Kind::Switch => v.push(on_off::FULL_CLUSTER),
-        Kind::Cover => v.push(wc::FULL_CLUSTER),
+        Kind::Switch => v.push(<DeviceHooks as OnOffHooks>::CLUSTER),
+        Kind::Cover => v.push(<CoverHandler as wc::ClusterHandler>::CLUSTER),
     }
     v
 }
@@ -1094,6 +1122,22 @@ mod tests {
         );
         assert!(endpoint_clusters(Kind::Cover).iter().any(|c| c.id == 258));
         assert!(!endpoint_clusters(Kind::Switch).iter().any(|c| c.id == 258));
+    }
+
+    #[test]
+    fn covers_advertise_the_position_attributes_a_controller_reads() {
+        let wc = endpoint_clusters(Kind::Cover)
+            .into_iter()
+            .find(|c| c.id == 258)
+            .expect("window covering cluster");
+        for id in [
+            wc::AttributeId::CurrentPositionLiftPercentage,
+            wc::AttributeId::CurrentPositionLiftPercent100ths,
+            wc::AttributeId::CurrentPositionLift,
+            wc::AttributeId::TargetPositionLiftPercent100ths,
+        ] {
+            assert!(wc.attribute(id as u32).is_some(), "missing attribute {id:?}");
+        }
     }
 
     #[test]
