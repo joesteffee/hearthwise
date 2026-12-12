@@ -43,9 +43,9 @@ use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::persist::DirKvBlobStore;
 use rs_matter::dm::{
-    endpoints, Async, Cluster, Dataver, DeviceType, Endpoint, EndptId, Handler, HandlerContext,
-    InvokeContext, InvokeReply, LifecycleOp, MatchContext, Node, NonBlockingHandler, ReadContext,
-    ReadReply, WriteContext,
+    endpoints, Async, AttrChangeNotifier, AttrId, Cluster, ClusterId, Dataver, DeviceType,
+    Endpoint, EndptId, Handler, HandlerContext, InvokeContext, InvokeReply, LifecycleOp,
+    MatchContext, Node, NonBlockingHandler, ReadContext, ReadReply, WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::stack::eth::PreexistingEthernet;
@@ -691,6 +691,39 @@ fn endpoint_clusters(kind: Kind) -> Vec<Cluster<'static>> {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// No-op attribute-change notifier for out-of-band commissioning-window changes.
+struct NoopNotify;
+
+impl AttrChangeNotifier for NoopNotify {
+    fn notify_attr_changed(&self, _endpoint_id: EndptId, _cluster_id: ClusterId, _attr_id: AttrId) {}
+    fn notify_cluster_changed(&self, _endpoint_id: EndptId, _cluster_id: ClusterId) {}
+    fn notify_endpoint_changed(&self, _endpoint_id: EndptId) {}
+    fn notify_all_changed(&self) {}
+}
+
+static NOOP_NOTIFY: NoopNotify = NoopNotify;
+
+/// Watch `<data_dir>/matter/open-window` and, when it appears, open a basic
+/// commissioning window using the original setup passcode. Runs on the Matter
+/// thread alongside the stack so it can borrow it without Send gymnastics.
+async fn watch_window_requests(
+    stack: &'static EthMatterStack<'static>,
+    dir: std::path::PathBuf,
+) -> Result<(), Error> {
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+        let req = dir.join("open-window");
+        if req.exists() {
+            let _ = std::fs::remove_file(&req);
+            tracing::info!("matter: commissioning window requested; opening (basic, original passcode)");
+            match stack.open_basic_comm_window(test_only_crypto(), &NOOP_NOTIFY) {
+                Ok(()) => tracing::info!("matter: commissioning window is open"),
+                Err(e) => tracing::warn!("matter: opening commissioning window failed: {e}"),
+            }
+        }
+    }
+}
+
 fn run_bridge(
     config: &MatterConfig,
     data_dir: std::path::PathBuf,
@@ -853,8 +886,13 @@ fn run_bridge(
         "matter: running multi-endpoint bridge (BuiltinMdns, test_only_crypto)"
     );
 
-    futures_lite::future::block_on(stack.run_eth(driver, &crypto, handler, kv, NoUserTask))
-        .map_err(|e| format!("run_eth: {e}"))?;
+    let stack_ref: &'static EthMatterStack<'static> = &*stack;
+    let watch = watch_window_requests(stack_ref, data_dir.clone());
+    futures_lite::future::block_on(futures_lite::future::or(
+        stack_ref.run_eth(driver, &crypto, handler, kv, NoUserTask),
+        watch,
+    ))
+    .map_err(|e| format!("run_eth: {e}"))?;
     Ok(())
 }
 
