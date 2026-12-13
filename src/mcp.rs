@@ -243,6 +243,7 @@ impl HearthwiseMcp {
             let trigger_type = match &a.trigger {
                 crate::automations::Trigger::StateChange { .. } => "state_change",
                 crate::automations::Trigger::Time { .. } => "time",
+                crate::automations::Trigger::Solar { .. } => "solar",
                 crate::automations::Trigger::Command { .. } => "command",
             };
             automations.push(AutomationSummaryOut {

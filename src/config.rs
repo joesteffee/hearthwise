@@ -130,6 +130,22 @@ pub struct ModulesConfig {
     pub envoy: bool,
 }
 
+/// Location for solar calculations (sunrise/sunset triggers).
+#[derive(Debug, Clone, Copy)]
+pub struct LocationConfig {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+impl Default for LocationConfig {
+    fn default() -> Self {
+        Self {
+            latitude: 37.7749,  // San Francisco, CA
+            longitude: -122.4194,
+        }
+    }
+}
+
 /// One virtual "ramp" switch, from the yaml `ramps:` list.
 ///
 /// A ramp is a switch whose `on` edge starts a timed brightness walk on a
@@ -172,6 +188,8 @@ pub struct Config {
     pub automations: AutomationsConfig,
     pub history: HistoryConfig,
     pub modules: ModulesConfig,
+    /// Location for solar calculations (yaml `latitude`/`longitude`).
+    pub location: LocationConfig,
     /// Virtual ramp switches (yaml `ramps:`). Absent section => the built-in
     /// Kids Room ramps; an empty list => no ramps at all.
     pub ramps: RampsConfig,
@@ -192,6 +210,8 @@ struct RawConfig {
     automations: Option<RawAutomations>,
     history: Option<RawHistory>,
     modules: Option<RawModules>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
     /// `None` when the whole `ramps:` section is absent (=> built-in ramps);
     /// `Some` with an empty list when it is present but empty (=> no ramps).
     ramps: Option<RawRamps>,
@@ -503,6 +523,12 @@ impl Config {
         let modules = raw.modules.unwrap_or_default();
         let ramps = resolve_ramps(raw.ramps.as_ref());
 
+        // Location for solar calculations (defaults to San Francisco)
+        let location = LocationConfig {
+            latitude: raw.latitude.unwrap_or(37.7749),
+            longitude: raw.longitude.unwrap_or(-122.4194),
+        };
+
         let path = PathBuf::from(&data_dir);
         std::fs::create_dir_all(&path).with_context(|| format!("cannot create data_dir {}", path.display()))?;
 
@@ -547,6 +573,7 @@ impl Config {
                 solar: modules.solar.unwrap_or(true),
                 envoy: modules.envoy.unwrap_or(true),
             },
+            location,
             ramps,
         })
     }

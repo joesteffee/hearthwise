@@ -11,11 +11,11 @@
 //!     - { type: notify, channel: alexa, message: "Front door opened" }
 //! ```
 //!
-//! Triggers: state_change | time | command.
+//! Triggers: state_change | time | solar | command.
 //! Conditions: state_eq | state_neq | present | enabled.
 //! Actions: notify | set_entity | log.
 //!
-//! The scheduler ticks every 5 seconds (time triggers) and subscribes to the
+//! The scheduler ticks every 5 seconds (time and solar triggers) and subscribes to the
 //! entity state broadcast (state_change triggers). Command triggers fire via
 //! `fire_command` (API / CLI). Nothing in the scheduler panics — failures
 //! are logged and recorded, never fatal.
@@ -23,13 +23,118 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::macros::format_description;
+use chrono::Timelike;
 
 use crate::config::glob_match;
 use crate::db::Db;
 use crate::entities::{Entities, EntityState, StateChange};
+
+// ---------- solar event calculator ----------
+
+/// Solar event times for the current day, computed from lat/lon.
+/// Cached and recomputed daily.
+#[derive(Debug, Clone)]
+struct SolarDay {
+    /// Date this cache is for (year, month, day).
+    date_key: (i32, u8, u8),
+    sunrise: time::Time,
+    sunset: time::Time,
+}
+
+/// Tracks solar events for a fixed location. Computes sunrise/sunset
+/// from the `sunrise` crate, caches the day's values, recomputes daily.
+struct SolarCalculator {
+    lat: f64,
+    lon: f64,
+    cache: Mutex<Option<SolarDay>>,
+}
+
+impl SolarCalculator {
+    fn new(lat: f64, lon: f64) -> Self {
+        SolarCalculator { lat, lon, cache: Mutex::new(None) }
+    }
+
+    /// Get today's sunrise/sunset, computing if not cached.
+    fn today_events(&self) -> Result<(time::Time, time::Time), String> {
+        let now = time::OffsetDateTime::now_utc();
+        let date_key = (now.year(), now.month(), now.day());
+
+        // Check cache
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(ref day) = *cache {
+                if day.date_key == date_key {
+                    return Ok((day.sunrise, day.sunset));
+                }
+            }
+        }
+
+        // Compute via sunrise crate
+        let (rise, set) = compute_sunrise_sunset(self.lat, self.lon, &now)
+            .ok_or_else(|| "could not compute sunrise/sunset (polar day/night?)".to_string())?;
+
+        let day = SolarDay { date_key, sunrise: rise, sunset: set };
+        *self.cache.lock().unwrap() = Some(day);
+        Ok((day.sunrise, day.sunset))
+    }
+}
+
+/// Compute sunrise and sunset using the `sunrise` crate.
+/// Returns (sunrise, sunset) as local time::Time values, or None on failure.
+fn compute_sunrise_sunset(
+    lat: f64,
+    lon: f64,
+    date: &time::OffsetDateTime,
+) -> Option<(time::Time, time::Time)> {
+    use sunrise::{Coordinates, SolarDay as SunriseDay, SolarEvent};
+
+    // Convert to chrono NaiveDate (the sunrise crate uses chrono)
+    let chrono_date = chrono::NaiveDate::from_ymd_opt(
+        date.year(),
+        date.month() as u32,
+        date.day() as u32,
+    )?;
+
+    let coords = Coordinates::new(lat, lon)?;
+    let solar_day = SunriseDay::new(coords, chrono_date);
+
+    // Get sunrise and sunset times (these return DateTime<Utc> directly, not Option)
+    let sunrise_utc = solar_day.event_time(SolarEvent::Sunrise);
+    let sunset_utc = solar_day.event_time(SolarEvent::Sunset);
+
+    // Convert chrono DateTime<Utc> to local time::Time
+    let sunrise_time = chrono_to_time(sunrise_utc.with_timezone(&chrono::Local))?;
+    let sunset_time = chrono_to_time(sunset_utc.with_timezone(&chrono::Local))?;
+
+    Some((sunrise_time, sunset_time))
+}
+
+/// Convert a chrono DateTime to time::Time (extracting hour, minute, second).
+fn chrono_to_time(dt: chrono::DateTime<chrono::Local>) -> Option<time::Time> {
+    time::Time::from_hms(
+        dt.hour() as u8,
+        dt.minute() as u8,
+        dt.second() as u8,
+    ).ok()
+}
+
+/// Convert time::Time to minutes since midnight.
+fn time_to_minutes(t: time::Time) -> f64 {
+    (t.hour() as f64 * 60.0) + (t.minute() as f64) + (t.second() as f64 / 60.0)
+}
+
+/// Convert minutes since midnight to time::Time, handling wraparound.
+fn minutes_to_time_local(minutes: f64) -> time::Time {
+    let normalized = minutes.rem_euclid(1440.0);
+    let hours = (normalized / 60.0) as u8;
+    let mins = (normalized % 60.0) as u8;
+    time::Time::from_hms(hours, mins, 0).unwrap_or(time::Time::MIDNIGHT)
+}
 
 // ---------- data model ----------
 
@@ -61,6 +166,15 @@ pub enum Trigger {
     },
     #[serde(rename = "time")]
     Time { at: String },
+    #[serde(rename = "solar")]
+    Solar {
+        /// "sunrise" or "sunset" — the solar event to trigger on.
+        event: String,
+        /// Minutes before/after the solar event (negative = before, positive = after).
+        /// Default: 0 (exact event).
+        #[serde(default)]
+        offset_minutes: Option<i32>,
+    },
     #[serde(rename = "command")]
     Command { name: String },
 }
@@ -187,6 +301,8 @@ pub struct Automations {
     pub notify_url: Option<String>,
     /// Last fired HH:MM per automation name (time trigger one-shot).
     last_time_fired: Mutex<HashMap<String, String>>,
+    /// Solar event calculator (lat/lon from config). If None, solar triggers are disabled.
+    solar_calc: Option<SolarCalculator>,
 }
 
 impl Automations {
@@ -197,6 +313,15 @@ impl Automations {
             db,
             notify_url,
             last_time_fired: Mutex::new(HashMap::new()),
+            solar_calc: None,
+        }
+    }
+
+    /// Set the solar calculator for sunrise/sunset triggers.
+    pub fn with_solar(self, lat: f64, lon: f64) -> Self {
+        Automations {
+            solar_calc: Some(SolarCalculator::new(lat, lon)),
+            ..self
         }
     }
 
@@ -435,11 +560,13 @@ impl Automations {
     fn on_time_tick(&self) {
         let now = time::OffsetDateTime::now_utc();
         let now_hhmm = format!("{:02}:{:02}", now.hour(), now.minute());
+        let now_time = time::Time::from_hms(now.hour(), now.minute(), 0).unwrap_or(time::Time::MIDNIGHT);
         let automations = self.automations.lock().unwrap().clone();
         for a in &automations {
             if !a.enabled {
                 continue;
             }
+            // Check time triggers
             if let Trigger::Time { at } = &a.trigger {
                 let at = at.trim();
                 let at_hhmm = at.get(..5).unwrap_or(at);
@@ -458,6 +585,59 @@ impl Automations {
                     let _ = this.run(&name, &trigger_label).await;
                 });
             }
+            // Check solar triggers
+            else if let Trigger::Solar { event, offset_minutes } = &a.trigger {
+                if let Some(ref calc) = self.solar_calc {
+                    let (sunrise, sunset) = match calc.today_events() {
+                        Ok(times) => times,
+                        Err(e) => {
+                            tracing::warn!("solar calc failed for automation {}: {}", a.name, e);
+                            continue;
+                        }
+                    };
+
+                    // Determine which event to check and apply offset
+                    let target_time = match event.to_lowercase().as_str() {
+                        "sunrise" => {
+                            let base = time_to_minutes(sunrise);
+                            let offset = offset_minutes.unwrap_or(0) as f64;
+                            minutes_to_time_local(base + offset)
+                        }
+                        "sunset" => {
+                            let base = time_to_minutes(sunset);
+                            let offset = offset_minutes.unwrap_or(0) as f64;
+                            minutes_to_time_local(base + offset)
+                        }
+                        _ => {
+                            tracing::warn!("unknown solar event '{}' for automation {}", event, a.name);
+                            continue;
+                        }
+                    };
+
+                    // Fire when we're within 1 minute of the target time
+                    let diff_minutes = (time_to_minutes(now_time) - time_to_minutes(target_time)).abs();
+                    if diff_minutes > 1.0 {
+                        continue;
+                    }
+
+                    // One-shot: only fire once per day
+                    let day_key = format!("{}-{:02}-{:02}", now.year(), now.month(), now.day());
+                    let fire_key = format!("{}:{}", a.name, day_key);
+                    let last = self.last_time_fired.lock().unwrap().get(&fire_key).cloned();
+                    if last.is_some() {
+                        continue;
+                    }
+                    self.last_time_fired.lock().unwrap().insert(fire_key, "fired".to_string());
+
+                    let this = self.clone_for_spawn();
+                    let name = a.name.clone();
+                    let trigger_label = format!("solar:{}{}", event, 
+                        offset_minutes.map(|o| format!("{:+}m", o)).unwrap_or_default());
+                    tokio::spawn(async move {
+                        let _ = this.run(&name, &trigger_label).await;
+                    });
+                }
+            }
         }
     }
 
@@ -470,6 +650,7 @@ impl Automations {
             db: self.db.clone(),
             notify_url: self.notify_url.clone(),
             last_time_fired: Mutex::new(self.last_time_fired.lock().unwrap().clone()),
+            solar_calc: self.solar_calc.as_ref().map(|sc| SolarCalculator::new(sc.lat, sc.lon)),
         })
     }
 

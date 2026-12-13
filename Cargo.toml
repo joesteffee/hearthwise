@@ -21,6 +21,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 time = { version = "0.3", features = ["formatting", "macros", "serde"] }
+sunrise = "2.0"
+chrono = "0.4"
 base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"

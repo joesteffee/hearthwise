@@ -58,3 +58,21 @@
     type: notify
     channel: alexa
     message: "The laundry is still running"
+
+- name: "Porch light on at sunset"
+  trigger:
+    type: solar
+    event: sunset
+  action:
+    type: set_entity
+    entity_id: switch.outside_porch_37
+    value: "on"
+
+- name: "Porch light off at sunrise"
+  trigger:
+    type: solar
+    event: sunrise
+  action:
+    type: set_entity
+    entity_id: switch.outside_porch_37
+    value: "off"

@@ -107,11 +107,19 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     }
 
     // Automations
-    let automations = Arc::new(automations::Automations::new(
+    let mut automation_builder = automations::Automations::new(
         entities.clone(),
         Some(db.clone()),
         config.public_url.clone(),
-    ));
+    );
+    
+    // Wire up solar calculator if location is configured
+    automation_builder = automation_builder.with_solar(
+        config.location.latitude,
+        config.location.longitude,
+    );
+    
+    let automations = Arc::new(automation_builder);
     if config.automations.enabled {
         match automations.load_from(&config.automations.file) {
             Ok(list) => tracing::info!(

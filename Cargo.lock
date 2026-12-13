@@ -1397,6 +1397,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "embassy-time-queue-utils",
  "futures-lite",
@@ -1416,6 +1417,7 @@ dependencies = [
  "serde_yml",
  "sha2 0.10.9",
  "static_cell",
+ "sunrise",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -3927,6 +3929,15 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "sunrise"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0733c9f1eaa06ed6d103d88e21f784449d08a6733c2ca2b39381cbcbcfe89272"
+dependencies = [
+ "chrono",
+]
 
 [[package]]
 name = "supports-color"

@@ -578,6 +578,12 @@ fn describe_trigger(trigger: &Trigger) -> String {
             None => format!("when {entity_id} changes"),
         },
         Trigger::Time { at } => format!("at {at}"),
+        Trigger::Solar { event, offset_minutes } => {
+            let offset_str = offset_minutes
+                .map(|o| if o == 0 { String::new() } else { format!(" {o:+}m") })
+                .unwrap_or_default();
+            format!("at {event}{offset_str}")
+        }
         Trigger::Command { name } => format!("on command “{name}”"),
     }
 }
