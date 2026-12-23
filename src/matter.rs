@@ -31,13 +31,15 @@ use rs_matter::dm::clusters::app::level_control::{
 };
 use rs_matter::dm::clusters::app::on_off::{self, NoLevelControl, OnOffHooks};
 use rs_matter::dm::clusters::decl::{
-    bridged_device_basic_information as bdbih, window_covering as wc,
+    boolean_state, bridged_device_basic_information as bdbih, illuminance_measurement,
+    occupancy_sensing, smoke_co_alarm, temperature_measurement, window_covering as wc,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _, DescHandler, PartsMatcher};
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::{
-    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_DIMMABLE_LIGHT,
-    DEV_TYPE_ON_OFF_PLUG_IN_UNIT, DEV_TYPE_WINDOW_COVERING,
+    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_CONTACT_SENSOR, DEV_TYPE_DIMMABLE_LIGHT,
+    DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_ON_OFF_PLUG_IN_UNIT,
+    DEV_TYPE_SMOKE_CO_ALARM, DEV_TYPE_TEMPERATURE_SENSOR, DEV_TYPE_WINDOW_COVERING,
 };
 use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
@@ -79,6 +81,16 @@ static SWITCH_LO: AtomicU16 = AtomicU16::new(0);
 static SWITCH_HI: AtomicU16 = AtomicU16::new(0);
 static COVER_LO: AtomicU16 = AtomicU16::new(0);
 static COVER_HI: AtomicU16 = AtomicU16::new(0);
+static CONTACT_LO: AtomicU16 = AtomicU16::new(0);
+static CONTACT_HI: AtomicU16 = AtomicU16::new(0);
+static MOTION_LO: AtomicU16 = AtomicU16::new(0);
+static MOTION_HI: AtomicU16 = AtomicU16::new(0);
+static TEMPERATURE_LO: AtomicU16 = AtomicU16::new(0);
+static TEMPERATURE_HI: AtomicU16 = AtomicU16::new(0);
+static ILLUMINANCE_LO: AtomicU16 = AtomicU16::new(0);
+static ILLUMINANCE_HI: AtomicU16 = AtomicU16::new(0);
+static SMOKE_LO: AtomicU16 = AtomicU16::new(0);
+static SMOKE_HI: AtomicU16 = AtomicU16::new(0);
 
 fn in_range(e: EndptId, lo: &AtomicU16, hi: &AtomicU16) -> bool {
     let (lo, hi) = (lo.load(Ordering::Relaxed), hi.load(Ordering::Relaxed));
@@ -94,8 +106,30 @@ fn is_switch(e: EndptId) -> bool {
 fn is_cover(e: EndptId) -> bool {
     in_range(e, &COVER_LO, &COVER_HI)
 }
+fn is_contact(e: EndptId) -> bool {
+    in_range(e, &CONTACT_LO, &CONTACT_HI)
+}
+fn is_motion(e: EndptId) -> bool {
+    in_range(e, &MOTION_LO, &MOTION_HI)
+}
+fn is_temperature(e: EndptId) -> bool {
+    in_range(e, &TEMPERATURE_LO, &TEMPERATURE_HI)
+}
+fn is_illuminance(e: EndptId) -> bool {
+    in_range(e, &ILLUMINANCE_LO, &ILLUMINANCE_HI)
+}
+fn is_smokeco(e: EndptId) -> bool {
+    in_range(e, &SMOKE_LO, &SMOKE_HI)
+}
 fn is_bridged(e: EndptId) -> bool {
-    is_light(e) || is_switch(e) || is_cover(e)
+    is_light(e)
+        || is_switch(e)
+        || is_cover(e)
+        || is_contact(e)
+        || is_motion(e)
+        || is_temperature(e)
+        || is_illuminance(e)
+        || is_smokeco(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -107,13 +141,32 @@ enum Kind {
     Light,
     Switch,
     Cover,
+    Contact,
+    Motion,
+    Temperature,
+    Illuminance,
+    SmokeCo,
 }
 
 struct Spec {
     endpoint: EndptId,
+    /// The entity driving this endpoint. For `Kind::SmokeCo` this is the smoke
+    /// entity when the device reports one, else the CO entity (see `smoke_co`).
     entity_id: String,
+    /// `Kind::SmokeCo` only: `(smoke entity, CO entity)` of the physical
+    /// device; either side may be absent.
+    smoke_co: Option<(Option<String>, Option<String>)>,
     name: String,
     kind: Kind,
+}
+
+fn device_class_of(entity: &Entity) -> String {
+    entity
+        .attributes
+        .get("device_class")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn kind_of(entity: &Entity) -> Option<Kind> {
@@ -122,6 +175,31 @@ fn kind_of(entity: &Entity) -> Option<Kind> {
         "light" => Some(Kind::Light),
         "switch" => Some(Kind::Switch),
         "cover" => Some(Kind::Cover),
+        "binary_sensor" => {
+            // Only the z-wave entities (published by zwavejs2mqtt) map to
+            // Matter sensor endpoints. MQTT-discovery entities — the ratgdo
+            // garage-door obstruction sensors — are not part of the z-wave
+            // network and stay out of the bridge.
+            if entity
+                .attributes
+                .get("discovery")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            match device_class_of(entity).as_str() {
+                "door" | "window" | "garage_door" | "opening" => Some(Kind::Contact),
+                "motion" | "occupancy" | "presence" => Some(Kind::Motion),
+                _ => None,
+            }
+        }
+        "sensor" => match device_class_of(entity).as_str() {
+            "temperature" => Some(Kind::Temperature),
+            "illuminance" => Some(Kind::Illuminance),
+            "smoke" | "carbon_monoxide" => Some(Kind::SmokeCo),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -678,6 +756,407 @@ impl wc::ClusterHandler for CoverHandler {
 }
 
 // ---------------------------------------------------------------------------
+// Sensor handlers — one per sensor endpoint
+// ---------------------------------------------------------------------------
+
+fn entity_on(entities: &Entities, entity_id: &str) -> bool {
+    entities
+        .get(entity_id)
+        .map(|e| matches!(e.state, EntityState::On))
+        .unwrap_or(false)
+}
+
+fn entity_value(entities: &Entities, entity_id: &str) -> Option<f64> {
+    entities
+        .get(entity_id)
+        .and_then(|e| e.attributes.get("value").and_then(Value::as_f64))
+}
+
+/// Any sensor state change bumps the dataver and tells subscribers (Alexa)
+/// the cluster changed. Shared by the sensor handler run loops.
+macro_rules! sensor_run {
+    ($self:ident, $ctx:ident, $read:expr, $handler:path) => {
+        async move {
+            let mut last = $read;
+            loop {
+                Timer::after(Duration::from_millis(500)).await;
+                let now = $read;
+                if now != last {
+                    last = now;
+                    $self.dataver.changed();
+                    $ctx.notify_cluster_changed(
+                        $self.endpoint,
+                        <Self as $handler>::CLUSTER.id,
+                    );
+                }
+            }
+        }
+    };
+}
+
+/// Contact Sensor (BooleanState 0x0045): StateValue true = open.
+struct ContactHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    entity_id: String,
+}
+
+impl ContactHandler {
+    fn open(&self) -> bool {
+        entity_on(&self.entities, &self.entity_id)
+    }
+}
+
+impl boolean_state::ClusterHandler for ContactHandler {
+    const CLUSTER: Cluster<'static> = boolean_state::FULL_CLUSTER
+        .with_revision(3)
+        .with_attrs(rs_matter::with!(
+            required;
+            boolean_state::AttributeId::StateValue
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn state_value(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(self.open())
+    }
+
+    fn run(
+        &self,
+        ctx: impl HandlerContext,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        sensor_run!(self, ctx, self.open(), boolean_state::ClusterHandler)
+    }
+}
+
+/// Motion (OccupancySensing 0x0406, PIR): Occupancy bit = motion detected.
+struct MotionHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    entity_id: String,
+}
+
+impl MotionHandler {
+    fn occupied(&self) -> bool {
+        entity_on(&self.entities, &self.entity_id)
+    }
+}
+
+impl occupancy_sensing::ClusterHandler for MotionHandler {
+    const CLUSTER: Cluster<'static> = occupancy_sensing::FULL_CLUSTER
+        .with_revision(7)
+        .with_attrs(rs_matter::with!(
+            required;
+            occupancy_sensing::AttributeId::Occupancy
+                | occupancy_sensing::AttributeId::OccupancySensorType
+                | occupancy_sensing::AttributeId::OccupancySensorTypeBitmap
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn occupancy(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancyBitmap, Error> {
+        Ok(if self.occupied() {
+            occupancy_sensing::OccupancyBitmap::OCCUPIED
+        } else {
+            occupancy_sensing::OccupancyBitmap::empty()
+        })
+    }
+
+    fn occupancy_sensor_type(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeEnum, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeEnum::PIR)
+    }
+
+    fn occupancy_sensor_type_bitmap(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeBitmap, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeBitmap::PIR)
+    }
+
+    fn run(
+        &self,
+        ctx: impl HandlerContext,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        sensor_run!(self, ctx, self.occupied(), occupancy_sensing::ClusterHandler)
+    }
+}
+
+/// Temperature Sensor (TemperatureMeasurement 0x0402): MeasuredValue in
+/// 0.01 °C.
+struct TemperatureHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    entity_id: String,
+}
+
+impl TemperatureHandler {
+    /// Entity value converted to 0.01 °C.
+    fn measured(&self) -> Option<i16> {
+        let e = self.entities.get(&self.entity_id)?;
+        let v = e.attributes.get("value").and_then(Value::as_f64)?;
+        let c = match e.unit.as_deref() {
+            Some("°F") | Some("F") | Some("fahrenheit") => (v - 32.0) * 5.0 / 9.0,
+            _ => v,
+        };
+        Some((c * 100.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
+    }
+}
+
+impl temperature_measurement::ClusterHandler for TemperatureHandler {
+    const CLUSTER: Cluster<'static> = temperature_measurement::FULL_CLUSTER
+        .with_revision(4)
+        .with_attrs(rs_matter::with!(
+            required;
+            temperature_measurement::AttributeId::MeasuredValue
+                | temperature_measurement::AttributeId::MinMeasuredValue
+                | temperature_measurement::AttributeId::MaxMeasuredValue
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<i16>, Error> {
+        Ok(match self.measured() {
+            Some(v) => rs_matter::tlv::Nullable::some(v),
+            None => rs_matter::tlv::Nullable::none(),
+        })
+    }
+    fn min_measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<i16>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(-4000)) // -40 °C
+    }
+    fn max_measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<i16>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(12500)) // 125 °C
+    }
+
+    fn run(
+        &self,
+        ctx: impl HandlerContext,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        sensor_run!(self, ctx, self.measured(), temperature_measurement::ClusterHandler)
+    }
+}
+
+/// Light Sensor (IlluminanceMeasurement 0x0400): MeasuredValue = 1 + 10000 *
+/// log10(lux). The PST02A reports illuminance as a 0..=100 % scale, mapped
+/// linearly onto the Matter log scale across four decades (1 lx .. 10000 lx).
+struct IlluminanceHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    entity_id: String,
+}
+
+impl IlluminanceHandler {
+    /// Entity value (0..=100 %) → Matter MeasuredValue.
+    fn measured(&self) -> Option<u16> {
+        let pct = entity_value(&self.entities, &self.entity_id)?;
+        let pct = pct.clamp(0.0, 100.0);
+        Some((1.0 + 400.0 * pct).round() as u16)
+    }
+}
+
+impl illuminance_measurement::ClusterHandler for IlluminanceHandler {
+    const CLUSTER: Cluster<'static> = illuminance_measurement::FULL_CLUSTER
+        .with_revision(3)
+        .with_attrs(rs_matter::with!(
+            required;
+            illuminance_measurement::AttributeId::MeasuredValue
+                | illuminance_measurement::AttributeId::MinMeasuredValue
+                | illuminance_measurement::AttributeId::MaxMeasuredValue
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<u16>, Error> {
+        Ok(match self.measured() {
+            Some(v) => rs_matter::tlv::Nullable::some(v),
+            None => rs_matter::tlv::Nullable::none(),
+        })
+    }
+    fn min_measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<u16>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(1))
+    }
+    fn max_measured_value(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<rs_matter::tlv::Nullable<u16>, Error> {
+        Ok(rs_matter::tlv::Nullable::some(0xFFFE))
+    }
+
+    fn run(
+        &self,
+        ctx: impl HandlerContext,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        sensor_run!(self, ctx, self.measured(), illuminance_measurement::ClusterHandler)
+    }
+}
+
+/// Smoke CO Alarm (SmokeCOAlarm 0x005C): smoke and CO states from the
+/// device's two hearthwise entities.
+struct SmokeCoHandler {
+    endpoint: EndptId,
+    dataver: Dataver,
+    entities: Arc<Entities>,
+    smoke_entity: Option<String>,
+    co_entity: Option<String>,
+}
+
+impl SmokeCoHandler {
+    fn detected(&self, entity: Option<&String>) -> bool {
+        entity
+            .and_then(|id| entity_value(&self.entities, id))
+            .map(|v| v >= 1.0)
+            .unwrap_or(false)
+    }
+
+    fn smoke(&self) -> bool {
+        self.detected(self.smoke_entity.as_ref())
+    }
+
+    fn co(&self) -> bool {
+        self.detected(self.co_entity.as_ref())
+    }
+}
+
+impl smoke_co_alarm::ClusterHandler for SmokeCoHandler {
+    const CLUSTER: Cluster<'static> = smoke_co_alarm::FULL_CLUSTER
+        .with_revision(2)
+        .with_attrs(rs_matter::with!(
+            required;
+            smoke_co_alarm::AttributeId::ExpressedState
+                | smoke_co_alarm::AttributeId::SmokeState
+                | smoke_co_alarm::AttributeId::COState
+                | smoke_co_alarm::AttributeId::BatteryAlert
+                | smoke_co_alarm::AttributeId::TestInProgress
+                | smoke_co_alarm::AttributeId::HardwareFaultAlert
+                | smoke_co_alarm::AttributeId::EndOfServiceAlert
+        ))
+        .with_cmds(rs_matter::with!());
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn expressed_state(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<smoke_co_alarm::ExpressedStateEnum, Error> {
+        Ok(if self.smoke() {
+            smoke_co_alarm::ExpressedStateEnum::SmokeAlarm
+        } else if self.co() {
+            smoke_co_alarm::ExpressedStateEnum::COAlarm
+        } else {
+            smoke_co_alarm::ExpressedStateEnum::Normal
+        })
+    }
+
+    fn smoke_state(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<smoke_co_alarm::AlarmStateEnum, Error> {
+        Ok(if self.smoke() {
+            smoke_co_alarm::AlarmStateEnum::Critical
+        } else {
+            smoke_co_alarm::AlarmStateEnum::Normal
+        })
+    }
+
+    fn co_state(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<smoke_co_alarm::AlarmStateEnum, Error> {
+        Ok(if self.co() {
+            smoke_co_alarm::AlarmStateEnum::Critical
+        } else {
+            smoke_co_alarm::AlarmStateEnum::Normal
+        })
+    }
+
+    fn battery_alert(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<smoke_co_alarm::AlarmStateEnum, Error> {
+        Ok(smoke_co_alarm::AlarmStateEnum::Normal)
+    }
+
+    fn test_in_progress(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn hardware_fault_alert(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn end_of_service_alert(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<smoke_co_alarm::EndOfServiceEnum, Error> {
+        Ok(smoke_co_alarm::EndOfServiceEnum::Normal)
+    }
+
+    fn handle_self_test_request(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        ctx: impl HandlerContext,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend {
+        sensor_run!(self, ctx, (self.smoke(), self.co()), smoke_co_alarm::ClusterHandler)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Node construction
 // ---------------------------------------------------------------------------
 
@@ -694,12 +1173,22 @@ static AGG_TYPES: [DeviceType; 1] = [DEV_TYPE_AGGREGATOR];
 static LIGHT_TYPES: [DeviceType; 2] = [DEV_TYPE_DIMMABLE_LIGHT, DEV_TYPE_BRIDGED_NODE];
 static SWITCH_TYPES: [DeviceType; 2] = [DEV_TYPE_ON_OFF_PLUG_IN_UNIT, DEV_TYPE_BRIDGED_NODE];
 static COVER_TYPES: [DeviceType; 2] = [DEV_TYPE_WINDOW_COVERING, DEV_TYPE_BRIDGED_NODE];
+static CONTACT_TYPES: [DeviceType; 2] = [DEV_TYPE_CONTACT_SENSOR, DEV_TYPE_BRIDGED_NODE];
+static MOTION_TYPES: [DeviceType; 2] = [DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_BRIDGED_NODE];
+static TEMPERATURE_TYPES: [DeviceType; 2] = [DEV_TYPE_TEMPERATURE_SENSOR, DEV_TYPE_BRIDGED_NODE];
+static ILLUMINANCE_TYPES: [DeviceType; 2] = [DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_BRIDGED_NODE];
+static SMOKE_TYPES: [DeviceType; 2] = [DEV_TYPE_SMOKE_CO_ALARM, DEV_TYPE_BRIDGED_NODE];
 
 fn device_types(kind: Kind) -> &'static [DeviceType] {
     match kind {
         Kind::Light => &LIGHT_TYPES,
         Kind::Switch => &SWITCH_TYPES,
         Kind::Cover => &COVER_TYPES,
+        Kind::Contact => &CONTACT_TYPES,
+        Kind::Motion => &MOTION_TYPES,
+        Kind::Temperature => &TEMPERATURE_TYPES,
+        Kind::Illuminance => &ILLUMINANCE_TYPES,
+        Kind::SmokeCo => &SMOKE_TYPES,
     }
 }
 
@@ -717,6 +1206,15 @@ fn endpoint_clusters(kind: Kind) -> Vec<Cluster<'static>> {
         }
         Kind::Switch => v.push(<DeviceHooks as OnOffHooks>::CLUSTER),
         Kind::Cover => v.push(<CoverHandler as wc::ClusterHandler>::CLUSTER),
+        Kind::Contact => v.push(<ContactHandler as boolean_state::ClusterHandler>::CLUSTER),
+        Kind::Motion => v.push(<MotionHandler as occupancy_sensing::ClusterHandler>::CLUSTER),
+        Kind::Temperature => {
+            v.push(<TemperatureHandler as temperature_measurement::ClusterHandler>::CLUSTER)
+        }
+        Kind::Illuminance => {
+            v.push(<IlluminanceHandler as illuminance_measurement::ClusterHandler>::CLUSTER)
+        }
+        Kind::SmokeCo => v.push(<SmokeCoHandler as smoke_co_alarm::ClusterHandler>::CLUSTER),
     }
     v
 }
@@ -786,6 +1284,18 @@ fn run_bridge(
     let mut levels: Vec<(EndptId, lc::HandlerAdaptor<&'static LevelControlHandler<'static, DeviceHooks, DeviceHooks>>)> = Vec::new();
     let mut switches: Vec<(EndptId, on_off::HandlerAdaptor<&'static on_off::OnOffHandler<'static, DeviceHooks, NoLevelControl>>)> = Vec::new();
     let mut covers: Vec<(EndptId, wc::HandlerAdaptor<CoverHandler>)> = Vec::new();
+    let mut contacts: Vec<(EndptId, boolean_state::HandlerAdaptor<ContactHandler>)> = Vec::new();
+    let mut motions: Vec<(EndptId, occupancy_sensing::HandlerAdaptor<MotionHandler>)> =
+        Vec::new();
+    let mut temperatures: Vec<(
+        EndptId,
+        temperature_measurement::HandlerAdaptor<TemperatureHandler>,
+    )> = Vec::new();
+    let mut illuminances: Vec<(
+        EndptId,
+        illuminance_measurement::HandlerAdaptor<IlluminanceHandler>,
+    )> = Vec::new();
+    let mut smokecos: Vec<(EndptId, smoke_co_alarm::HandlerAdaptor<SmokeCoHandler>)> = Vec::new();
 
     // Aggregator endpoint.
     {
@@ -797,21 +1307,24 @@ fn run_bridge(
     let (mut l_lo, mut l_hi) = (u16::MAX, 0u16);
     let (mut s_lo, mut s_hi) = (u16::MAX, 0u16);
     let (mut c_lo, mut c_hi) = (u16::MAX, 0u16);
+    let (mut ct_lo, mut ct_hi) = (u16::MAX, 0u16);
+    let (mut mo_lo, mut mo_hi) = (u16::MAX, 0u16);
+    let (mut te_lo, mut te_hi) = (u16::MAX, 0u16);
+    let (mut il_lo, mut il_hi) = (u16::MAX, 0u16);
+    let (mut sm_lo, mut sm_hi) = (u16::MAX, 0u16);
     for s in &specs {
-        match s.kind {
-            Kind::Light => {
-                l_lo = l_lo.min(s.endpoint);
-                l_hi = l_hi.max(s.endpoint + 1);
-            }
-            Kind::Switch => {
-                s_lo = s_lo.min(s.endpoint);
-                s_hi = s_hi.max(s.endpoint + 1);
-            }
-            Kind::Cover => {
-                c_lo = c_lo.min(s.endpoint);
-                c_hi = c_hi.max(s.endpoint + 1);
-            }
-        }
+        let (lo, hi) = match s.kind {
+            Kind::Light => (&mut l_lo, &mut l_hi),
+            Kind::Switch => (&mut s_lo, &mut s_hi),
+            Kind::Cover => (&mut c_lo, &mut c_hi),
+            Kind::Contact => (&mut ct_lo, &mut ct_hi),
+            Kind::Motion => (&mut mo_lo, &mut mo_hi),
+            Kind::Temperature => (&mut te_lo, &mut te_hi),
+            Kind::Illuminance => (&mut il_lo, &mut il_hi),
+            Kind::SmokeCo => (&mut sm_lo, &mut sm_hi),
+        };
+        *lo = (*lo).min(s.endpoint);
+        *hi = (*hi).max(s.endpoint + 1);
     }
     let clean = |v: u16| if v == u16::MAX { 0 } else { v };
     LIGHT_LO.store(clean(l_lo), Ordering::SeqCst);
@@ -820,6 +1333,16 @@ fn run_bridge(
     SWITCH_HI.store(s_hi, Ordering::SeqCst);
     COVER_LO.store(clean(c_lo), Ordering::SeqCst);
     COVER_HI.store(c_hi, Ordering::SeqCst);
+    CONTACT_LO.store(clean(ct_lo), Ordering::SeqCst);
+    CONTACT_HI.store(ct_hi, Ordering::SeqCst);
+    MOTION_LO.store(clean(mo_lo), Ordering::SeqCst);
+    MOTION_HI.store(mo_hi, Ordering::SeqCst);
+    TEMPERATURE_LO.store(clean(te_lo), Ordering::SeqCst);
+    TEMPERATURE_HI.store(te_hi, Ordering::SeqCst);
+    ILLUMINANCE_LO.store(clean(il_lo), Ordering::SeqCst);
+    ILLUMINANCE_HI.store(il_hi, Ordering::SeqCst);
+    SMOKE_LO.store(clean(sm_lo), Ordering::SeqCst);
+    SMOKE_HI.store(sm_hi, Ordering::SeqCst);
 
     for spec in &specs {
         let ep = spec.endpoint;
@@ -870,6 +1393,66 @@ fn run_bridge(
                     }),
                 ));
             }
+            Kind::Contact => {
+                contacts.push((
+                    ep,
+                    boolean_state::HandlerAdaptor(ContactHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        entity_id: spec.entity_id.clone(),
+                    }),
+                ));
+            }
+            Kind::Motion => {
+                motions.push((
+                    ep,
+                    occupancy_sensing::HandlerAdaptor(MotionHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        entity_id: spec.entity_id.clone(),
+                    }),
+                ));
+            }
+            Kind::Temperature => {
+                temperatures.push((
+                    ep,
+                    temperature_measurement::HandlerAdaptor(TemperatureHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        entity_id: spec.entity_id.clone(),
+                    }),
+                ));
+            }
+            Kind::Illuminance => {
+                illuminances.push((
+                    ep,
+                    illuminance_measurement::HandlerAdaptor(IlluminanceHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        entity_id: spec.entity_id.clone(),
+                    }),
+                ));
+            }
+            Kind::SmokeCo => {
+                let (smoke_entity, co_entity) = spec
+                    .smoke_co
+                    .clone()
+                    .unwrap_or_else(|| (Some(spec.entity_id.clone()), None));
+                smokecos.push((
+                    ep,
+                    smoke_co_alarm::HandlerAdaptor(SmokeCoHandler {
+                        endpoint: ep,
+                        dataver: Dataver::new_rand(&mut rand),
+                        entities: entities.clone(),
+                        smoke_entity,
+                        co_entity,
+                    }),
+                ));
+            }
         }
     }
 
@@ -880,6 +1463,11 @@ fn run_bridge(
     let level_bank = HandlerBank::new(levels);
     let switch_bank = HandlerBank::new(switches);
     let cover_bank = HandlerBank::new(covers);
+    let contact_bank = HandlerBank::new(contacts);
+    let motion_bank = HandlerBank::new(motions);
+    let temperature_bank = HandlerBank::new(temperatures);
+    let illuminance_bank = HandlerBank::new(illuminances);
+    let smokeco_bank = HandlerBank::new(smokecos);
     let basic_info = bdbih::HandlerAdaptor(BasicInfoHandler {
         dataver: Dataver::new_rand(&mut rand),
         entries: info_entries,
@@ -902,7 +1490,12 @@ fn run_bridge(
             .chain(|e, c| is_light(e) && c == 6, Async(light_bank))
             .chain(|e, c| is_light(e) && c == 8, Async(level_bank))
             .chain(|e, c| is_switch(e) && c == 6, Async(switch_bank))
-            .chain(|e, c| is_cover(e) && c == 258, Async(cover_bank)),
+            .chain(|e, c| is_cover(e) && c == 258, Async(cover_bank))
+            .chain(|e, c| is_contact(e) && c == 69, Async(contact_bank))
+            .chain(|e, c| is_motion(e) && c == 1030, Async(motion_bank))
+            .chain(|e, c| is_temperature(e) && c == 1026, Async(temperature_bank))
+            .chain(|e, c| is_illuminance(e) && c == 1024, Async(illuminance_bank))
+            .chain(|e, c| is_smokeco(e) && c == 92, Async(smokeco_bank)),
     );
 
     let mut kv_store = DirKvBlobStore::new(kv_dir.clone());
@@ -990,23 +1583,90 @@ fn wait_for_specs(entities: &Entities, expose: &[String], max_devices: u16) -> V
     }
 }
 
+/// The Z-Wave node a CC 113 notification entity belongs to: the topic prefix
+/// before the channel id (`hearthwise/<loc>/<node>/113/...`).
+fn notification_node_key(entity: &Entity) -> Option<String> {
+    let topic = entity.topic_path.as_deref()?;
+    let parts: Vec<&str> = topic.split('/').collect();
+    let idx = parts.iter().position(|p| *p == "113")?;
+    Some(parts[..idx].join("/"))
+}
+
+/// Alexa device name: the entity's display name, with a type suffix for the
+/// multi-function sensors so the endpoints of one physical device stay
+/// distinguishable in the Alexa app.
+fn sensor_display_name(entity: &Entity, kind: Kind) -> String {
+    match kind {
+        Kind::Motion => format!("{} Motion", entity.display_name),
+        Kind::Temperature => format!("{} Temperature", entity.display_name),
+        Kind::Illuminance => format!("{} Illuminance", entity.display_name),
+        _ => entity.display_name.clone(),
+    }
+}
+
 fn build_specs(entities: &Entities, ids: &[String], max_devices: u16) -> Vec<Spec> {
-    let mut out = Vec::new();
-    for (i, id) in ids.iter().enumerate() {
-        if i >= max_devices as usize {
+    let mut out: Vec<Spec> = Vec::new();
+    let mut paired_devices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for id in ids {
+        let Some(e) = entities.get(id) else { continue };
+        let Some(kind) = kind_of(&e) else { continue };
+
+        // The smoke and CO entities of one physical device share a single
+        // Smoke CO Alarm endpoint: emit it once per device (on the smoke
+        // entity when present) and pair the CO entity with it.
+        let mut smoke_co = None;
+        let mut primary = id.clone();
+        if kind == Kind::SmokeCo {
+            let key = notification_node_key(&e)
+                .or_else(|| e.device_id.clone())
+                .unwrap_or_else(|| id.clone());
+            if !paired_devices.insert(key.clone()) {
+                continue; // already paired with the endpoint emitted for this device
+            }
+            let mut smoke_id: Option<String> = None;
+            let mut co_id: Option<String> = None;
+            for other in ids {
+                let Some(oe) = entities.get(other) else { continue };
+                if kind_of(&oe) != Some(Kind::SmokeCo) {
+                    continue;
+                }
+                let okey = notification_node_key(&oe)
+                    .or_else(|| oe.device_id.clone())
+                    .unwrap_or_else(|| oe.id.clone());
+                if okey != key {
+                    continue;
+                }
+                match device_class_of(&oe).as_str() {
+                    "smoke" => smoke_id = Some(other.clone()),
+                    "carbon_monoxide" => co_id = Some(other.clone()),
+                    _ => {}
+                }
+            }
+            primary = smoke_id.clone().or(co_id.clone()).unwrap_or_else(|| id.clone());
+            smoke_co = Some((smoke_id, co_id));
+        }
+
+        if out.len() >= max_devices as usize {
             tracing::warn!(
                 cap = max_devices,
-                dropped = ids.len() - i,
+                dropped = ids.len() - out.len(),
                 "matter: device cap reached"
             );
             break;
         }
-        let Some(e) = entities.get(id) else { continue };
-        let Some(kind) = kind_of(&e) else { continue };
+        let name = if kind == Kind::SmokeCo {
+            entities
+                .get(&primary)
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| e.display_name.clone())
+        } else {
+            sensor_display_name(&e, kind)
+        };
         out.push(Spec {
-            endpoint: 2 + i as u16,
-            entity_id: id.clone(),
-            name: e.display_name.clone(),
+            endpoint: 2 + out.len() as u16,
+            entity_id: primary,
+            smoke_co,
+            name,
             kind,
         });
     }
@@ -1162,5 +1822,183 @@ mod tests {
         assert!(cover_closed(&ent("cover.a", EntityState::Off, None)));
         assert!(!cover_closed(&ent("cover.a", EntityState::On, None)));
         assert!(cover_closed(&ent("cover.a", EntityState::Unknown, None)));
+    }
+
+    fn sensor_ent(
+        id: &str,
+        name: &str,
+        dc: &str,
+        unit: Option<&str>,
+        topic: &str,
+        device_id: &str,
+    ) -> Entity {
+        Entity {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            platform: crate::entities::EntityPlatform::Mqtt,
+            state: EntityState::Unknown,
+            attributes: serde_json::json!({ "device_class": dc, "value": 0.0 }),
+            device_id: Some(device_id.to_string()),
+            room: None,
+            unit: unit.map(str::to_string),
+            updated_at: String::new(),
+            topic_path: Some(topic.to_string()),
+        }
+    }
+
+    #[test]
+    fn sensor_entities_map_to_sensor_kinds_and_others_are_skipped() {
+        let contact = sensor_ent(
+            "binary_sensor.living_room_front_door_113_access_control_opening_state",
+            "Front Door",
+            "door",
+            None,
+            "hearthwise/living_room/front_door/113/0/Access_Control/Opening_state",
+            "front_door",
+        );
+        assert_eq!(kind_of(&contact), Some(Kind::Contact));
+
+        let motion = sensor_ent(
+            "binary_sensor.kids_room_door_113_home_security_motion_sensor_status",
+            "Kids Room Door",
+            "motion",
+            None,
+            "hearthwise/Kids_Room_Door/113/0/Home_Security/Motion_sensor_status",
+            "Kids_Room_Door",
+        );
+        assert_eq!(kind_of(&motion), Some(Kind::Motion));
+
+        let temp = sensor_ent(
+            "sensor.kids_room_door_49_air_temperature",
+            "Kids Room Door",
+            "temperature",
+            Some("°F"),
+            "hearthwise/Kids_Room_Door/49/0/Air_temperature",
+            "Kids_Room_Door",
+        );
+        assert_eq!(kind_of(&temp), Some(Kind::Temperature));
+
+        let lux = sensor_ent(
+            "sensor.kids_room_door_49_illuminance",
+            "Kids Room Door",
+            "illuminance",
+            None,
+            "hearthwise/Kids_Room_Door/49/0/Illuminance",
+            "Kids_Room_Door",
+        );
+        assert_eq!(kind_of(&lux), Some(Kind::Illuminance));
+
+        let smoke = sensor_ent(
+            "sensor.hall_smoke_alarm_113_smoke_alarm_sensor_status",
+            "Smoke Alarm",
+            "smoke",
+            None,
+            "hearthwise/hall/smoke_alarm/113/0/Smoke_Alarm/Sensor_status",
+            "smoke_alarm",
+        );
+        let co = sensor_ent(
+            "sensor.hall_smoke_alarm_113_co_alarm_sensor_status",
+            "Smoke Alarm",
+            "carbon_monoxide",
+            None,
+            "hearthwise/hall/smoke_alarm/113/0/CO_Alarm/Sensor_status",
+            "smoke_alarm",
+        );
+        assert_eq!(kind_of(&smoke), Some(Kind::SmokeCo));
+        assert_eq!(kind_of(&co), Some(Kind::SmokeCo));
+
+        // Battery / power readings are not sensor endpoints.
+        let battery = sensor_ent(
+            "sensor.garage_garage_inside_door_128_level",
+            "Battery",
+            "battery",
+            None,
+            "hearthwise/garage/garage_inside_door/128/0/level",
+            "garage_inside_door",
+        );
+        assert_eq!(kind_of(&battery), None);
+
+        // Discovery-based binary sensors (ratgdo obstruction) are not z-wave.
+        let mut obstruction = contact.clone();
+        obstruction.id = "binary_sensor.leftgarage".to_string();
+        obstruction.attributes["discovery"] = serde_json::json!(true);
+        assert_eq!(kind_of(&obstruction), None);
+    }
+
+    #[test]
+    fn sensor_endpoints_advertise_the_right_device_type_and_cluster() {
+        for (kind, dtype, cluster_id) in [
+            (Kind::Contact, DEV_TYPE_CONTACT_SENSOR, 69u32),
+            (Kind::Motion, DEV_TYPE_OCCUPANCY_SENSOR, 1030),
+            (Kind::Temperature, DEV_TYPE_TEMPERATURE_SENSOR, 1026),
+            (Kind::Illuminance, DEV_TYPE_LIGHT_SENSOR, 1024),
+            (Kind::SmokeCo, DEV_TYPE_SMOKE_CO_ALARM, 92),
+        ] {
+            let types = device_types(kind);
+            assert_eq!(types.len(), 2, "{kind:?}");
+            assert_eq!(types[0].dtype, dtype.dtype, "{kind:?}: application type first");
+            assert_eq!(types[1].dtype, DEV_TYPE_BRIDGED_NODE.dtype, "{kind:?}: bridged node");
+            let ids: Vec<_> = endpoint_clusters(kind).iter().map(|c| c.id).collect();
+            assert!(ids.contains(&29), "{kind:?}: Descriptor");
+            assert!(ids.contains(&57), "{kind:?}: BridgedDeviceBasicInformation");
+            assert!(ids.contains(&cluster_id), "{kind:?}: cluster {cluster_id}");
+        }
+    }
+
+    #[test]
+    fn smoke_and_co_of_one_device_pair_into_one_endpoint() {
+        let entities = crate::entities::Entities::new();
+        let smoke_id = "sensor.hall_smoke_alarm_113_smoke_alarm_sensor_status";
+        let co_id = "sensor.hall_smoke_alarm_113_co_alarm_sensor_status";
+        entities.upsert(sensor_ent(
+            smoke_id,
+            "Smoke Alarm",
+            "smoke",
+            None,
+            "hearthwise/hall/smoke_alarm/113/0/Smoke_Alarm/Sensor_status",
+            "smoke_alarm",
+        ));
+        entities.upsert(sensor_ent(
+            co_id,
+            "Smoke Alarm",
+            "carbon_monoxide",
+            None,
+            "hearthwise/hall/smoke_alarm/113/0/CO_Alarm/Sensor_status",
+            "smoke_alarm",
+        ));
+        let ids = vec![co_id.to_string(), smoke_id.to_string()];
+        let specs = build_specs(&entities, &ids, 48);
+        assert_eq!(specs.len(), 1, "one endpoint for smoke + CO");
+        let s = &specs[0];
+        assert_eq!(s.kind, Kind::SmokeCo);
+        assert_eq!(s.endpoint, 2);
+        assert_eq!(s.entity_id, smoke_id);
+        assert_eq!(s.name, "Smoke Alarm");
+        assert_eq!(
+            s.smoke_co,
+            Some((Some(smoke_id.to_string()), Some(co_id.to_string())))
+        );
+    }
+
+    #[test]
+    fn sensor_names_get_a_type_suffix_for_alexa() {
+        let motion = sensor_ent(
+            "binary_sensor.kids_room_door_113_home_security_motion_sensor_status",
+            "Kids Room Door",
+            "motion",
+            None,
+            "hearthwise/Kids_Room_Door/113/0/Home_Security/Motion_sensor_status",
+            "Kids_Room_Door",
+        );
+        assert_eq!(sensor_display_name(&motion, Kind::Motion), "Kids Room Door Motion");
+        let temp = sensor_ent(
+            "sensor.kids_room_door_49_air_temperature",
+            "Kids Room Door",
+            "temperature",
+            Some("°F"),
+            "hearthwise/Kids_Room_Door/49/0/Air_temperature",
+            "Kids_Room_Door",
+        );
+        assert_eq!(sensor_display_name(&temp, Kind::Temperature), "Kids Room Door Temperature");
     }
 }

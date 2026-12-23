@@ -62,7 +62,7 @@ impl SolarCalculator {
     /// Get today's sunrise/sunset, computing if not cached.
     fn today_events(&self) -> Result<(time::Time, time::Time), String> {
         let now = time::OffsetDateTime::now_utc();
-        let date_key = (now.year(), now.month(), now.day());
+        let date_key = (now.year(), now.month() as u8, now.day());
 
         // Check cache
         {
@@ -80,7 +80,7 @@ impl SolarCalculator {
 
         let day = SolarDay { date_key, sunrise: rise, sunset: set };
         *self.cache.lock().unwrap() = Some(day);
-        Ok((day.sunrise, day.sunset))
+        Ok((rise, set))
     }
 }
 

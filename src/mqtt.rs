@@ -189,6 +189,10 @@ pub struct ParsedTopic {
     pub endpoint: Option<u16>,
     pub property: Option<String>,
     pub property_key: Option<String>,
+    /// Group segment of a zwave-js notification state topic
+    /// (`<...>/113/<endpoint>/<Group>/<Property>`, e.g.
+    /// `Access_Control/Opening_state`). `None` for the generic shape.
+    pub group: Option<String>,
     pub value_id: Option<u16>,
     pub is_old: bool,
     pub rest: String,
@@ -289,6 +293,7 @@ pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
             endpoint: None,
             property: Some("currentValue".to_string()),
             property_key: None,
+            group: None,
             value_id: Some(value_id),
             is_old: true,
             rest,
@@ -313,6 +318,38 @@ pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
         (last.to_string(), None, parts.len() - 1) // everything before property
     };
     let property_idx = nodes_end;
+    // Grouped notification shape (zwave-js CC 113 semantic values):
+    // <location>/<node>/113/<endpoint>/<Group>/<Property> — one extra
+    // non-numeric segment between the endpoint and the property.
+    if !keyed
+        && parts.len() >= 5
+        && !parts[parts.len() - 2].chars().all(|c| c.is_ascii_digit())
+        && parts[parts.len() - 3].chars().all(|c| c.is_ascii_digit())
+        && parts[parts.len() - 4].chars().all(|c| c.is_ascii_digit())
+    {
+        let property = parts[parts.len() - 1].to_string();
+        let group = Some(parts[parts.len() - 2].to_string());
+        let endpoint: u16 = parts[parts.len() - 3].parse().ok()?;
+        let channel_id: u16 = parts[parts.len() - 4].parse().ok()?;
+        let nodes = &parts[..parts.len() - 4];
+        let (node_location, node_name) = match nodes.len() {
+            1 => (None, nodes[0].to_string()),
+            2 => (Some(nodes[0].to_string()), nodes[1].to_string()),
+            _ => return None,
+        };
+        return Some(ParsedTopic {
+            node_location,
+            node_name,
+            channel_id,
+            endpoint: Some(endpoint),
+            property: Some(property),
+            property_key: None,
+            group,
+            value_id: None,
+            is_old: false,
+            rest,
+        });
+    }
     let endpoint: u16 = parts[property_idx - 1].parse().ok()?;
     let channel_id: u16 = parts[property_idx - 2].parse().ok()?;
     let nodes = &parts[..property_idx - 2];
@@ -328,6 +365,7 @@ pub fn parse_topic(topic: &str, prefix: &str) -> Option<ParsedTopic> {
         endpoint: Some(endpoint),
         property: Some(property),
         property_key: key,
+        group: None,
         value_id: None,
         is_old: false,
         rest,
@@ -397,11 +435,52 @@ fn classify(parsed: &ParsedTopic) -> (&'static str, Option<&'static str>) {
         // 128 is Battery: its `level` is a charge percentage, so a door
         // sensor's battery must not be read as a contact sensor.
         128 => return ("sensor", Some("battery")),
-        // 49 Multilevel Sensor / 50 Meter / 113 Notification are readings;
-        // anchoring them keeps the name heuristics from re-labelling e.g. a
-        // "door" notification as a contact sensor. (48 Binary Sensor is left
-        // to the property heuristics: "Door-Window" carries the device class.)
-        49 | 50 | 113 => return ("sensor", None),
+        // 49 Multilevel Sensor readings: the property names the measurement
+        // (Air_temperature / Illuminance / Relative_humidity).
+        49 => {
+            if property.contains("temperature") {
+                return ("sensor", Some("temperature"));
+            }
+            if property.contains("illuminance") || property.contains("luminance") {
+                return ("sensor", Some("illuminance"));
+            }
+            if property.contains("humidity") {
+                return ("sensor", Some("humidity"));
+            }
+            return ("sensor", None);
+        }
+        // 50 Meter: a reading; anchored so name heuristics don't re-label it.
+        50 => return ("sensor", None),
+        // 113 Notification: the semantic state variables (group + property)
+        // carry the actual sensor states — door contact, motion, smoke/CO.
+        // Anchored before the property heuristics so a "door" notification
+        // never becomes a contact sensor. Event buckets (`unknown`,
+        // `alarmType`, `alarmLevel`) stay plain sensors.
+        113 => {
+            let group = parsed.group.as_deref().unwrap_or("").to_ascii_lowercase();
+            match group.as_str() {
+                "access_control" if property == "opening_state" => {
+                    let dc = if node_hay.contains("window") && !node_hay.contains("door") {
+                        Some("window")
+                    } else {
+                        Some("door")
+                    };
+                    return ("binary_sensor", dc);
+                }
+                "home_security" if property == "motion_sensor_status" => {
+                    return ("binary_sensor", Some("motion"));
+                }
+                "smoke_alarm" if property == "sensor_status" => {
+                    return ("sensor", Some("smoke"));
+                }
+                "co_alarm" if property == "sensor_status" => {
+                    return ("sensor", Some("carbon_monoxide"));
+                }
+                _ => return ("sensor", None),
+            }
+        }
+        // 48 Binary Sensor is left to the property heuristics: "Door-Window"
+        // carries the device class.
         _ => {}
     }
 
@@ -491,6 +570,13 @@ fn classify_fallback(value: &Value) -> &'static str {
 fn detect_unit(hay: &str) -> Option<&'static str> {
     let h = hay.to_ascii_lowercase();
     if h.contains("fahrenheit") || h.contains("°f") {
+        return Some("°F");
+    }
+    // zwave-js CC 49 "Air temperature": the MQTT payload carries no scale, and
+    // the device reports in the unit its Temperature Scale parameter selects.
+    // The PST02A in this deployment is configured Fahrenheit (parameter
+    // 5[0x08] = 0, the default).
+    if h.contains("air_temperature") || h.contains("air temperature") {
         return Some("°F");
     }
     if h.contains("temperature") || h.contains("temp") || h.contains("°c") {
@@ -712,7 +798,12 @@ fn is_generic_property(property: &str) -> bool {
 /// `dimmingDuration`, `sceneId`). Only the observable ones describe a device;
 /// the rest would create duplicate accessories that flap between pending and
 /// actual state.
-fn is_observable_property(property: Option<&str>, key: Option<&str>) -> bool {
+fn is_observable_property(parsed: &ParsedTopic) -> bool {
+    if is_sensor_state_topic(parsed) {
+        return true;
+    }
+    let property = parsed.property.as_deref();
+    let key = parsed.property_key.as_deref();
     // A channel-level "status" is node liveness (`{"value":true,"status":
     // "Alive"}`), not a controllable device state.
     if property.map(|p| p.eq_ignore_ascii_case("status")).unwrap_or(false) && key.is_none() {
@@ -729,6 +820,29 @@ fn is_observable_property(property: Option<&str>, key: Option<&str>) -> bool {
             p.as_str(),
             "currentvalue" | "level" | "value" | "scene" | "state" | "status"
         ),
+    }
+}
+
+/// Sensor-state topics that carry real device state under non-generic property
+/// names: CC 49 readings (`Air_temperature`, `Illuminance`) and the CC 113
+/// semantic notification variables (`Access_Control/Opening_state`,
+/// `Home_Security/Motion_sensor_status`, `Smoke_Alarm/Sensor_status`, ...).
+/// Everything else under those channels is metadata or event buckets.
+fn is_sensor_state_topic(parsed: &ParsedTopic) -> bool {
+    let prop = parsed.property.as_deref().unwrap_or("").to_ascii_lowercase();
+    let group = parsed.group.as_deref().unwrap_or("").to_ascii_lowercase();
+    match parsed.channel_id {
+        49 => matches!(
+            prop.as_str(),
+            "air_temperature" | "illuminance" | "relative_humidity"
+        ),
+        113 => match group.as_str() {
+            "access_control" => prop == "opening_state",
+            "home_security" => prop == "motion_sensor_status",
+            "smoke_alarm" | "co_alarm" => prop == "sensor_status",
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -781,6 +895,67 @@ fn state_from_discovery_payload(value: &Value, config: &Value) -> EntityState {
         return EntityState::On;
     }
     state_from_value(value)
+}
+
+/// Deterministic entity id for a parsed topic:
+/// `<domain>.<location>_<node>_<channel>[_<group>][_<property>][_<key>]`.
+/// The location segment is dropped when it merely repeats the node name
+/// (zwavejs2mqtt's old shape publishes `<loc>/<node>` with both equal), and
+/// generic property names (currentValue) are omitted so ids stay readable.
+fn entity_id_for(domain: &str, parsed: &ParsedTopic) -> String {
+    let mut parts = Vec::new();
+    if let Some(loc) = parsed.node_location.as_deref() {
+        if slugify(loc) != slugify(&parsed.node_name) {
+            parts.push(slugify(loc));
+        }
+    }
+    parts.push(slugify(&parsed.node_name));
+    parts.push(parsed.channel_id.to_string());
+    if let Some(group) = parsed.group.as_deref() {
+        parts.push(slugify(group));
+    }
+    if let Some(prop) = parsed.property.as_deref() {
+        if !is_generic_property(prop) {
+            parts.push(slugify(prop));
+        }
+    }
+    if let Some(key) = parsed.property_key.as_deref() {
+        parts.push(slugify(key));
+    }
+    format!("{domain}.{}", parts.join("_"))
+}
+
+/// The zwave payload's `time` (epoch ms), when the payload is the zwave JSON
+/// shape.
+fn payload_time(payload: &str) -> Option<i64> {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|v| v.get("time").and_then(|t| t.as_i64()))
+}
+
+/// The motion entity id to clear when a "motion ended" report arrives.
+///
+/// The Philio PST02A sends Home Security event 254 for motion end; zwave-js has
+/// no semantic mapping for that event and publishes it under
+/// `Home_Security/unknown`, while `Motion_sensor_status` keeps its last value
+/// (8). Returns the node's motion entity id so the caller can fold the clear
+/// event into it.
+fn motion_clear_target(parsed: &ParsedTopic, payload: &str) -> Option<String> {
+    if parsed.channel_id != 113 {
+        return None;
+    }
+    if !parsed.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case("Home_Security")) {
+        return None;
+    }
+    if !parsed.property.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("unknown")) {
+        return None;
+    }
+    if parse_payload(payload).value.as_f64() != Some(254.0) {
+        return None;
+    }
+    let mut motion = parsed.clone();
+    motion.property = Some("Motion_sensor_status".to_string());
+    Some(entity_id_for("binary_sensor", &motion))
 }
 
 /// Build the entity that corresponds to an incoming message (both shapes).
@@ -866,31 +1041,21 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
     } else {
         state_from_value_for_domain(&payload.value, domain)
     };
-
-    // Entity id: <domain>.<location>_<node>_<channel>[_<property>][_<key>].
-    // The location segment is dropped when it merely repeats the node name
-    // (zwavejs2mqtt's old shape publishes `<loc>/<node>` with both equal), and
-    // generic property names (currentValue/value/level) are omitted so ids stay
-    // stable and readable.
-    let id_slug = {
-        let mut parts = Vec::new();
-        if let Some(loc) = parsed.node_location.as_deref() {
-            if slugify(loc) != slugify(&node_name) {
-                parts.push(slugify(loc));
-            }
+    // CC 113 Home_Security/Motion_sensor_status: the Z-Wave event codes 7/8
+    // mean motion detected and 0 is idle. The generic 1/0 mapping would leave
+    // 8 Unknown.
+    let state = if domain == "binary_sensor" && device_class == Some("motion") {
+        match payload.value.as_f64() {
+            Some(7.0) | Some(8.0) => EntityState::On,
+            Some(0.0) => EntityState::Off,
+            _ => state,
         }
-        parts.push(slugify(&node_name));
-        parts.push(parsed.channel_id.to_string());
-        if let Some(prop) = parsed.property.as_deref() {
-            if !is_generic_property(prop) {
-                parts.push(slugify(prop));
-            }
-        }
-        if let Some(key) = parsed.property_key.as_deref() {
-            parts.push(slugify(key));
-        }
-        format!("{domain}.{}", parts.join("_"))
+    } else {
+        state
     };
+
+    // Entity id: <domain>.<location>_<node>_<channel>[_<group>][_<property>][_<key>].
+    let id_slug = entity_id_for(domain, parsed);
 
     // Layer 2: the zwave payload's `nodeName` is the friendly name; normalize
     // it (`_` -> space, title-case). Layer 3 (id derivation) applies when the
@@ -1055,12 +1220,35 @@ pub async fn run(
                                 None => debug!(topic, "discovery config ignored (unsupported domain or empty payload)"),
                             }
                         } else if let Some(parsed) = parse_topic(&topic, &config.prefix) {
-                            if is_pseudo_node(&parsed.node_name, parsed.node_location.as_deref())
-                                || !is_observable_property(
-                                    parsed.property.as_deref(),
-                                    parsed.property_key.as_deref(),
-                                )
-                            {
+                            if is_pseudo_node(&parsed.node_name, parsed.node_location.as_deref()) {
+                                debug!(topic = %topic, "skipping non-device zwave topic");
+                                continue;
+                            }
+                            // The PST02A reports "motion ended" as a Home
+                            // Security event 254, which zwave-js files under the
+                            // `Home_Security/unknown` bucket instead of updating
+                            // `Motion_sensor_status`. Fold it into the node's
+                            // motion entity so the state returns to Off.
+                            if let Some(motion_id) = motion_clear_target(&parsed, &payload) {
+                                if let Some(mut entity) = entities.get(&motion_id) {
+                                    if let Some(ts) = payload_time(&payload) {
+                                        if last_seen_time
+                                            .get(&motion_id)
+                                            .is_some_and(|prev| ts < *prev)
+                                        {
+                                            continue;
+                                        }
+                                        last_seen_time.insert(motion_id.clone(), ts);
+                                    }
+                                    entity.state = EntityState::Off;
+                                    entity.attributes["value"] = serde_json::json!(0);
+                                    entity.attributes["raw"] = Value::String(payload.clone());
+                                    entities.upsert(entity);
+                                    debug!(entity_id = %motion_id, "mqtt motion cleared (Home Security event 254)");
+                                }
+                                continue;
+                            }
+                            if !is_observable_property(&parsed) {
                                 debug!(topic = %topic, "skipping non-device zwave topic");
                                 continue;
                             }
@@ -1676,5 +1864,126 @@ mod tests {
         );
         assert_eq!(e.id, "sensor.garage_garage_inside_door_113_alarmtype");
         assert_eq!(e.device_id.as_deref(), Some("garage_inside_door"));
+    }
+
+    #[test]
+    fn grouped_notification_door_contact_ingests_as_binary_sensor() {
+        let topic = "hearthwise/living_room/front_door/113/0/Access_Control/Opening_state";
+        let p = parse_topic(topic, "hearthwise").unwrap();
+        assert_eq!(p.channel_id, 113);
+        assert_eq!(p.endpoint, Some(0));
+        assert_eq!(p.group.as_deref(), Some("Access_Control"));
+        assert_eq!(p.property.as_deref(), Some("Opening_state"));
+        assert!(is_observable_property(&p));
+
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":1,"nodeName":"front door","nodeLocation":"living room"}"#,
+            topic,
+        );
+        assert_eq!(
+            e.id,
+            "binary_sensor.living_room_front_door_113_access_control_opening_state"
+        );
+        assert_eq!(e.state, EntityState::On);
+        assert_eq!(
+            e.attributes.get("device_class").and_then(Value::as_str),
+            Some("door")
+        );
+    }
+
+    #[test]
+    fn motion_status_maps_event_codes_and_clear_event_finds_entity() {
+        let topic = "hearthwise/Kids_Room_Door/113/0/Home_Security/Motion_sensor_status";
+        let p = parse_topic(topic, "hearthwise").unwrap();
+        assert!(is_observable_property(&p));
+
+        let on = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":8,"nodeName":"Kids Room Door"}"#,
+            topic,
+        );
+        assert_eq!(
+            on.id,
+            "binary_sensor.kids_room_door_113_home_security_motion_sensor_status"
+        );
+        assert_eq!(on.state, EntityState::On);
+        assert_eq!(
+            on.attributes.get("device_class").and_then(Value::as_str),
+            Some("motion")
+        );
+
+        let off = entity_from_topic(
+            &p,
+            r#"{"time":2,"value":0,"nodeName":"Kids Room Door"}"#,
+            topic,
+        );
+        assert_eq!(off.state, EntityState::Off);
+
+        // The PST02A sends motion-end as Home_Security event 254, which
+        // zwave-js publishes under the `unknown` bucket; it must resolve to
+        // the same motion entity so the state returns to Off.
+        let clear_topic = "hearthwise/Kids_Room_Door/113/0/Home_Security/unknown";
+        let clear = parse_topic(clear_topic, "hearthwise").unwrap();
+        assert_eq!(
+            motion_clear_target(&clear, r#"{"time":3,"value":254}"#).as_deref(),
+            Some("binary_sensor.kids_room_door_113_home_security_motion_sensor_status")
+        );
+        // Other Home Security events are not motion clears.
+        assert_eq!(motion_clear_target(&clear, r#"{"time":3,"value":4}"#), None);
+    }
+
+    #[test]
+    fn smoke_co_and_temperature_topics_ingest_with_device_classes() {
+        let t = "hearthwise/hall/smoke_alarm/113/0/Smoke_Alarm/Sensor_status";
+        let p = parse_topic(t, "hearthwise").unwrap();
+        assert!(is_observable_property(&p));
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1,"value":0,"nodeName":"smoke_alarm","nodeLocation":"hall"}"#,
+            t,
+        );
+        assert_eq!(e.id, "sensor.hall_smoke_alarm_113_smoke_alarm_sensor_status");
+        assert_eq!(
+            e.attributes.get("device_class").and_then(Value::as_str),
+            Some("smoke")
+        );
+
+        let t2 = "hearthwise/hall/smoke_alarm/113/0/CO_Alarm/Sensor_status";
+        let p2 = parse_topic(t2, "hearthwise").unwrap();
+        let e2 = entity_from_topic(&p2, r#"{"time":1,"value":0}"#, t2);
+        assert_eq!(
+            e2.attributes.get("device_class").and_then(Value::as_str),
+            Some("carbon_monoxide")
+        );
+
+        let t3 = "hearthwise/Kids_Room_Door/49/0/Air_temperature";
+        let p3 = parse_topic(t3, "hearthwise").unwrap();
+        assert!(is_observable_property(&p3));
+        let e3 = entity_from_topic(
+            &p3,
+            r#"{"time":1,"value":73,"nodeName":"Kids Room Door"}"#,
+            t3,
+        );
+        assert_eq!(e3.id, "sensor.kids_room_door_49_air_temperature");
+        assert_eq!(e3.unit.as_deref(), Some("°F"));
+        assert_eq!(
+            e3.attributes.get("device_class").and_then(Value::as_str),
+            Some("temperature")
+        );
+    }
+
+    #[test]
+    fn notification_metadata_topics_stay_hidden() {
+        for t in [
+            "hearthwise/hall/smoke_alarm/113/0/Smoke_Alarm/Alarm_status",
+            "hearthwise/Kids_Room_Door/113/0/Home_Security/Cover_status",
+            "hearthwise/living_room/front_door/113/0/Access_Control/Door_state",
+            "hearthwise/living_room/front_door/113/0/Access_Control/Door_state_simple",
+            "hearthwise/living_room/front_door/113/0/alarmType",
+        ] {
+            let p = parse_topic(t, "hearthwise").unwrap();
+            assert!(!is_observable_property(&p), "{t} must not be ingested");
+        }
     }
 }

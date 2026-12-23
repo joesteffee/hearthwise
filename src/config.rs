@@ -98,8 +98,14 @@ impl Default for MatterConfig {
             port: 5540,
             discriminator: 3840,
             passcode: "20202021".to_string(),
-            expose: vec!["switch.*".to_string(), "light.*".to_string()],
-            max_devices: 40,
+            expose: vec![
+                "switch.*".to_string(),
+                "light.*".to_string(),
+                "cover.*".to_string(),
+                "sensor.*".to_string(),
+                "binary_sensor.*".to_string(),
+            ],
+            max_devices: 48,
         }
     }
 }
@@ -508,9 +514,15 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| "20202021".to_string()),
             expose: matter_raw.expose.clone().unwrap_or_else(|| {
-                vec!["switch.*".to_string(), "light.*".to_string()]
+                vec![
+                    "switch.*".to_string(),
+                    "light.*".to_string(),
+                    "cover.*".to_string(),
+                    "sensor.*".to_string(),
+                    "binary_sensor.*".to_string(),
+                ]
             }),
-            max_devices: matter_raw.max_devices.unwrap_or(40),
+            max_devices: matter_raw.max_devices.unwrap_or(48),
         };
 
         let automations = raw.automations.unwrap_or_default();
@@ -802,6 +814,7 @@ mod tests {
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
             modules: ModulesConfig::default(),
             ramps: RampsConfig::default(),
+            location: LocationConfig::default(),
         };
         assert!(cfg.homekit_exposes("switch.stairs"));
         assert!(!cfg.homekit_exposes("sensor.garage"));
@@ -814,8 +827,17 @@ mod tests {
         assert_eq!(m.port, 5540);
         assert_eq!(m.discriminator, 3840);
         assert_eq!(m.passcode, "20202021");
-        assert_eq!(m.expose, vec!["switch.*", "light.*"]);
-        assert_eq!(m.max_devices, 40);
+        assert_eq!(
+            m.expose,
+            vec![
+                "switch.*",
+                "light.*",
+                "cover.*",
+                "sensor.*",
+                "binary_sensor.*"
+            ]
+        );
+        assert_eq!(m.max_devices, 48);
         // Alexa's real bridged-device ceiling is ~50, not 100; the default cap
         // must stay safely under it.
         assert!(m.max_devices < 50, "max_devices default must be under ~50");
@@ -852,6 +874,7 @@ mod tests {
             history: HistoryConfig { raw_days: 13, rollup_days: 1825 },
             modules: ModulesConfig::default(),
             ramps: RampsConfig::default(),
+            location: LocationConfig::default(),
         };
         assert!(cfg.matter_exposes("switch.stairs"));
         assert!(cfg.matter_exposes("light.kitchen"));
