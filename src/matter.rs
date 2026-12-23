@@ -1675,6 +1675,59 @@ fn build_specs(entities: &Entities, ids: &[String], max_devices: u16) -> Vec<Spe
 
 const WAIT_FOR_ENTITY: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Stable endpoint numbers per entity id.
+///
+/// Matter controllers (Alexa in particular) identify bridged child devices by
+/// their endpoint number and cache each child's device type when first seen.
+/// Numbering endpoints by sorted position meant that adding new entities (the
+/// sensor endpoints) — or a dead z-wave node dropping out — renumbered every
+/// later endpoint, so a controller kept the old type for whichever entity now
+/// occupied the old number (Kid's Room Door showing as a light: endpoint 8 used
+/// to be the Guest Room light). Persisting `entity_id -> endpoint` in
+/// `<data_dir>/matter/endpoints.json` and never reusing a number for a
+/// different entity keeps existing children stable across restarts and
+/// registry changes.
+fn assign_stable_endpoints(data_dir: &std::path::Path, specs: &mut [Spec]) {
+    let path = data_dir.join("matter").join("endpoints.json");
+    let mut map: std::collections::BTreeMap<String, u16> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut next = map
+        .values()
+        .copied()
+        .max()
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(2)
+        .max(2);
+    let mut changed = false;
+    for s in specs.iter_mut() {
+        match map.get(&s.entity_id) {
+            Some(&ep) => s.endpoint = ep,
+            None => {
+                s.endpoint = next;
+                map.insert(s.entity_id.clone(), next);
+                next = next.saturating_add(1);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(&map) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&path, json) {
+                tracing::warn!(path = %path.display(), error = %e, "matter: could not persist endpoint map");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "matter: could not serialize endpoint map"),
+    }
+}
+
 pub fn start_matter_bridge(config: &Config, entities: Arc<Entities>) -> Result<MatterBridge, String> {
     if !config.matter.enabled {
         return Err("matter bridge is disabled".to_string());
@@ -1689,7 +1742,7 @@ pub fn start_matter_bridge(config: &Config, entities: Arc<Entities>) -> Result<M
     let joiner = std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            let specs = wait_for_specs(&entities, &expose, max_devices);
+            let mut specs = wait_for_specs(&entities, &expose, max_devices);
             if specs.is_empty() {
                 tracing::warn!(
                     ?expose,
@@ -1697,6 +1750,7 @@ pub fn start_matter_bridge(config: &Config, entities: Arc<Entities>) -> Result<M
                 );
                 return;
             }
+            assign_stable_endpoints(&data_dir, &mut specs);
             for s in &specs {
                 tracing::info!(endpoint = s.endpoint, entity = %s.entity_id, kind = ?s.kind, "matter: bridged");
             }
@@ -2000,5 +2054,51 @@ mod tests {
             "Kids_Room_Door",
         );
         assert_eq!(sensor_display_name(&temp, Kind::Temperature), "Kids Room Door Temperature");
+    }
+
+    #[test]
+    fn endpoint_numbers_stay_stable_across_registry_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearthwise-matter-endpoints-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let entities = crate::entities::Entities::new();
+        entities.upsert(ent("light.hall", EntityState::On, None));
+        entities.upsert(ent("cover.garage", EntityState::Off, None));
+        let ids = vec!["cover.garage".to_string(), "light.hall".to_string()];
+        let mut specs = build_specs(&entities, &ids, 48);
+        assign_stable_endpoints(&dir, &mut specs);
+        let by_id: std::collections::HashMap<String, u16> =
+            specs.iter().map(|s| (s.entity_id.clone(), s.endpoint)).collect();
+        assert_eq!(by_id["cover.garage"], 2);
+        assert_eq!(by_id["light.hall"], 3);
+
+        // A new entity that sorts before the existing ones must not steal
+        // their endpoint numbers (Alexa keys child types by endpoint number).
+        entities.upsert(ent("cover.aaa", EntityState::Off, None));
+        let ids = vec![
+            "cover.aaa".to_string(),
+            "cover.garage".to_string(),
+            "light.hall".to_string(),
+        ];
+        let mut specs = build_specs(&entities, &ids, 48);
+        assign_stable_endpoints(&dir, &mut specs);
+        let by_id: std::collections::HashMap<String, u16> =
+            specs.iter().map(|s| (s.entity_id.clone(), s.endpoint)).collect();
+        assert_eq!(by_id["cover.garage"], 2);
+        assert_eq!(by_id["light.hall"], 3);
+        assert_eq!(by_id["cover.aaa"], 4);
+
+        // A missing entity's number is not given to a different entity.
+        entities.upsert(ent("cover.zzz", EntityState::Off, None));
+        let mut specs = build_specs(&entities, &["cover.zzz".to_string()], 48);
+        assign_stable_endpoints(&dir, &mut specs);
+        assert_eq!(specs[0].endpoint, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
