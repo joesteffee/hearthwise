@@ -500,6 +500,7 @@ impl bdbih::ClusterHandler for BasicInfoHandler {
                 | bdbih::AttributeId::VendorName
                 | bdbih::AttributeId::ProductName
                 | bdbih::AttributeId::SerialNumber
+                | bdbih::AttributeId::UniqueID
         ))
         .with_cmds(rs_matter::with!());
 
@@ -545,6 +546,18 @@ impl bdbih::ClusterHandler for BasicInfoHandler {
         out: rs_matter::tlv::Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
         Ok(out.set(self.name(ctx.endpt()))?)
+    }
+
+    fn unique_id<P: rs_matter::tlv::TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: rs_matter::tlv::Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        // Stable per-endpoint identity. Endpoint numbers are persisted in
+        // `matter/endpoints.json`, so this survives restarts and renumbering of
+        // other entities. Controllers (notably Apple Home) key bridged
+        // accessories by this value; omitting it makes them unresolvable.
+        Ok(out.set(&format!("hearthwise-{}", ctx.endpt().unwrap_or(0)))?)
     }
 
     fn handle_keep_active(
