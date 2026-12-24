@@ -48,6 +48,23 @@ impl MqttCommandPublisher {
     }
 }
 
+/// Highest level a Z-Wave Multilevel Switch (CC 38) accepts. The command class
+/// defines levels as 0..=99, with 99 meaning fully on; 100 is not a valid level
+/// and the write is dropped.
+const ZWAVE_MAX_LEVEL: f64 = 99.0;
+
+/// True when a zwavejs2mqtt topic path belongs to a CC 38 dimmer:
+/// `.../38/<endpoint>/<property>[/<propertyKey>]`.
+fn is_zwave_dimmer_path(path: &str) -> bool {
+    path.rsplit('/').skip(1).take(3).any(|segment| segment == "38")
+}
+
+/// Z-Wave dimmer level -> registry percent. Full on (99) is 100%; every other
+/// level is already the percent. Inverse of the clamp in `publish_command`.
+fn zwave_level_to_percent(level: f64) -> f64 {
+    if level == ZWAVE_MAX_LEVEL { 100.0 } else { level }
+}
+
 impl CommandPublisher for MqttCommandPublisher {
     fn publish_command(
         &self,
@@ -133,11 +150,16 @@ impl CommandPublisher for MqttCommandPublisher {
             format!("{path}/set")
         };
         // HA expects ON/OFF for switches; everything else (numbers/values) is
-        // sent verbatim.
+        // sent verbatim, except that 100% on a Z-Wave dimmer is level 99.
+        let over_max = is_light
+            && is_zwave_dimmer_path(path)
+            && numeric.is_some_and(|n| n > ZWAVE_MAX_LEVEL);
         let payload = if is_on {
             "ON".to_string()
         } else if is_off {
             "OFF".to_string()
+        } else if over_max {
+            ZWAVE_MAX_LEVEL.to_string()
         } else {
             value.to_string()
         };
@@ -1080,7 +1102,16 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
     }
     if domain == "light" {
         if let Some(n) = payload.value.as_f64() {
-            attributes["brightness"] = serde_json::json!(n.clamp(0.0, 255.0) as u64);
+            let level = if parsed.channel_id == 38 {
+                zwave_level_to_percent(n)
+            } else {
+                n
+            };
+            attributes["brightness"] = serde_json::json!(level.clamp(0.0, 255.0) as u64);
+            // Keep `value` on the same percent scale (`raw` keeps the payload).
+            if level != n {
+                attributes["value"] = serde_json::json!(level);
+            }
         }
     }
     Entity {
@@ -1446,6 +1477,62 @@ mod tests {
         );
         let cmd3 = rx3.try_recv().unwrap();
         assert_eq!(cmd3.payload, "ON");
+    }
+
+    #[test]
+    fn zwave_dimmer_accepts_every_percent_from_1_to_100() {
+        // Regression: 100% was published as level 100, which is not a valid
+        // Z-Wave Multilevel Switch level (0..=99), so the light ignored it.
+        let attributes = serde_json::json!({ "device_class": "light" });
+        for (path, topic) in [
+            (
+                "homeassistant/man_cave/man_cave/38/0/currentValue",
+                "homeassistant/man_cave/man_cave/38/0/targetValue/set",
+            ),
+            (
+                "homeassistant/man_cave/man_cave/38/0/level",
+                "homeassistant/man_cave/man_cave/38/0/level/set",
+            ),
+        ] {
+            for percent in 1..=100u32 {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                MqttCommandPublisher::new(tx).publish_command(
+                    "light.man_cave_38",
+                    &percent.to_string(),
+                    Some(path),
+                    &attributes,
+                );
+                let cmd = rx.try_recv().unwrap();
+                assert_eq!(cmd.topic, topic);
+                assert_eq!(cmd.payload, percent.min(99).to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn non_zwave_light_keeps_100_verbatim() {
+        // The 99 ceiling is a Z-Wave rule, not a general one.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        MqttCommandPublisher::new(tx).publish_command(
+            "light.lamp",
+            "100",
+            None,
+            &serde_json::json!({ "command_topic": "lamp/set" }),
+        );
+        assert_eq!(rx.try_recv().unwrap().payload, "100");
+    }
+
+    #[test]
+    fn zwave_dimmer_full_on_reports_100_percent() {
+        // The dimmer reports full on as 99; without the reverse mapping a
+        // light set to 100% would read back as 99%.
+        let topic = "homeassistant/man_cave/man_cave/38/0/currentValue";
+        let p = parse_topic(topic, "homeassistant").unwrap();
+        for (level, percent) in [(0u64, 0u64), (1, 1), (50, 50), (98, 98), (99, 100)] {
+            let e = entity_from_topic(&p, &format!(r#"{{"time":1,"value":{level}}}"#), topic);
+            assert_eq!(e.attributes["brightness"].as_u64(), Some(percent));
+            assert_eq!(e.attributes["value"].as_f64(), Some(percent as f64));
+        }
     }
 
     #[test]
