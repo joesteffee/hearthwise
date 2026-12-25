@@ -807,7 +807,14 @@ macro_rules! sensor_run {
     };
 }
 
-/// Contact Sensor (BooleanState 0x0045): StateValue true = open.
+/// OccupancySensing feature bit PIR (Passive Infrared).
+const FEATURE_OCCUPANCY_PIR: u32 = 0x2;
+/// SmokeCOAlarm feature bits.
+const FEATURE_SMOKE_ALARM: u32 = 0x1;
+const FEATURE_CO_ALARM: u32 = 0x2;
+
+/// Contact Sensor (BooleanState 0x0045): StateValue true = closed (contact
+/// made), false = open, per the Matter Device Library.
 struct ContactHandler {
     endpoint: EndptId,
     dataver: Dataver,
@@ -818,6 +825,11 @@ struct ContactHandler {
 impl ContactHandler {
     fn open(&self) -> bool {
         entity_on(&self.entities, &self.entity_id)
+    }
+
+    /// Matter `StateValue`: true while the contact is closed.
+    fn contact(&self) -> bool {
+        !self.open()
     }
 }
 
@@ -838,7 +850,7 @@ impl boolean_state::ClusterHandler for ContactHandler {
     }
 
     fn state_value(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
-        Ok(self.open())
+        Ok(self.contact())
     }
 
     fn run(
@@ -866,6 +878,8 @@ impl MotionHandler {
 impl occupancy_sensing::ClusterHandler for MotionHandler {
     const CLUSTER: Cluster<'static> = occupancy_sensing::FULL_CLUSTER
         .with_revision(7)
+        // At least one sensing-technology feature is mandatory.
+        .with_features(FEATURE_OCCUPANCY_PIR)
         .with_attrs(rs_matter::with!(
             required;
             occupancy_sensing::AttributeId::Occupancy
@@ -1081,6 +1095,8 @@ impl SmokeCoHandler {
 impl smoke_co_alarm::ClusterHandler for SmokeCoHandler {
     const CLUSTER: Cluster<'static> = smoke_co_alarm::FULL_CLUSTER
         .with_revision(2)
+        // At least one of SMOKE and CO is mandatory.
+        .with_features(FEATURE_SMOKE_ALARM | FEATURE_CO_ALARM)
         .with_attrs(rs_matter::with!(
             required;
             smoke_co_alarm::AttributeId::ExpressedState
@@ -1725,6 +1741,10 @@ fn assign_stable_endpoints(data_dir: &std::path::Path, specs: &mut [Spec]) {
             }
         }
     }
+    // rs-matter binary-searches `Node::endpoints` by id while expanding
+    // wildcard paths (and only debug-asserts the order). Out-of-order
+    // endpoints silently truncate every read after the first attribute.
+    specs.sort_by_key(|s| s.endpoint);
     if !changed {
         return;
     }
@@ -2013,6 +2033,35 @@ mod tests {
     }
 
     #[test]
+    fn contact_state_value_is_true_when_closed() {
+        let id = "binary_sensor.kids_room_door_113_access_control_opening_state";
+        let entities = Arc::new(crate::entities::Entities::new());
+        let handler = |state| {
+            entities.upsert(ent(id, state, None));
+            ContactHandler {
+                endpoint: 2,
+                dataver: Dataver::new(0),
+                entities: entities.clone(),
+                entity_id: id.to_string(),
+            }
+        };
+        assert!(!handler(EntityState::On).contact(), "open door");
+        assert!(handler(EntityState::Off).contact(), "closed door");
+    }
+
+    #[test]
+    fn sensor_clusters_declare_their_mandatory_features() {
+        let features = |kind, id| {
+            endpoint_clusters(kind)
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.feature_map)
+        };
+        assert_eq!(features(Kind::Motion, 1030), Some(0x2));
+        assert_eq!(features(Kind::SmokeCo, 92), Some(0x3));
+    }
+
+    #[test]
     fn smoke_and_co_of_one_device_pair_into_one_endpoint() {
         let entities = crate::entities::Entities::new();
         let smoke_id = "sensor.hall_smoke_alarm_113_smoke_alarm_sensor_status";
@@ -2105,6 +2154,11 @@ mod tests {
         assert_eq!(by_id["cover.garage"], 2);
         assert_eq!(by_id["light.hall"], 3);
         assert_eq!(by_id["cover.aaa"], 4);
+
+        // The node must list endpoints in ascending order even when a new
+        // entity sorts first by name.
+        let order: Vec<u16> = specs.iter().map(|s| s.endpoint).collect();
+        assert_eq!(order, vec![2, 3, 4]);
 
         // A missing entity's number is not given to a different entity.
         entities.upsert(ent("cover.zzz", EntityState::Off, None));
