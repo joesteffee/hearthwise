@@ -2,7 +2,7 @@
  *
  * The pages are server-rendered; this script adds:
  *   - dashboard: 5s polling of /v1/entities, click-to-toggle controls
- *   - energy:    per-entity /v1/history charts + /v1/metrics rollup chart,
+ *   - energy:    whole-house /v1/history charts with per-entity add/remove,
  *                rendered as inline SVG (no chart library)
  *   - automations: "Run now" buttons hitting /v1/automations/{name}/run
  *
@@ -162,27 +162,42 @@
 
   // ---------- energy ----------
 
+  var WHOLE_HOUSE_POWER_ID = "sensor.garage_power_meter_50_value_66049";
+  var WHOLE_HOUSE_ENERGY_ID = "sensor.garage_power_meter_50_value_65537";
+
   var RANGES = {
-    "1h": { seconds: 3600, granularity: "raw" },
-    "6h": { seconds: 21600, granularity: "raw" },
-    "24h": { seconds: 86400, granularity: "raw" },
-    "7d": { seconds: 604800, granularity: "hour" },
-    "30d": { seconds: 2592000, granularity: "day" }
+    "1h": { granularity: "raw", gapMs: 15 * 60 * 1000 },
+    "6h": { granularity: "raw", gapMs: 30 * 60 * 1000 },
+    "24h": { granularity: "raw", gapMs: 2 * 3600 * 1000 },
+    "7d": { granularity: "hour", gapMs: 6 * 3600 * 1000 },
+    "30d": { granularity: "day", gapMs: 2 * 86400 * 1000 },
+    "90d": { granularity: "day", gapMs: 3 * 86400 * 1000 },
+    "365d": { granularity: "day", gapMs: 7 * 86400 * 1000 }
   };
 
   function initEnergy() {
     var entitySelect = document.getElementById("entity-select");
     var rangeSelect = document.getElementById("range-select");
-    var metricSelect = document.getElementById("metric-select");
     var charts = document.getElementById("charts");
+    var entityById = {};
     var chartCount = 0;
+
+    // The two whole-house boxes are rendered in the HTML. Load their history
+    // right away, without waiting for /v1/entities to populate the dropdown.
+    loadAllCharts();
 
     fetchJson("/v1/entities")
       .then(function (data) {
         setConn(true);
         var entities = data.entities || [];
+        entities.forEach(function (e) { entityById[e.entity_id] = e; });
         updateStats(entities);
-        var numeric = entities.filter(function (e) { return e.value != null; });
+        var numeric = entities.filter(function (e) {
+          return domainOf(e.entity_id) === "sensor" && e.value != null;
+        }).sort(function (a, b) {
+          return (a.display_name || a.entity_id).localeCompare(b.display_name || b.entity_id);
+        });
+        entitySelect.innerHTML = "";
         numeric.forEach(function (e) {
           var opt = document.createElement("option");
           opt.value = e.entity_id;
@@ -199,70 +214,74 @@
     document.getElementById("add-chart").addEventListener("click", function () {
       var id = entitySelect.value;
       if (!id) return;
+      var ent = entityById[id];
+      var title = ent ? ((ent.display_name || id) + (ent.unit ? " (" + ent.unit + ")" : "")) : id;
       chartCount += 1;
       var box = document.createElement("div");
       box.className = "chart-box";
-      box.innerHTML = '<h2>' + esc(id) +
+      box.setAttribute("data-entity-id", id);
+      box.setAttribute("data-title", title);
+      box.innerHTML = '<h2>' + esc(title) +
         ' <button class="link-btn" data-remove="' + chartCount + '">remove</button></h2>' +
         '<div class="chart-slot"><div class="chart-msg">loading…</div></div>';
       charts.appendChild(box);
       box.querySelector("[data-remove]").addEventListener("click", function () {
         box.remove();
       });
-      loadHistoryChart(box.querySelector(".chart-slot"), id, rangeSelect.value);
+      loadBox(box);
     });
 
-    rangeSelect.addEventListener("change", function () {
-      charts.querySelectorAll(".chart-box").forEach(function (box) {
-        var slot = box.querySelector(".chart-slot");
-        var title = box.querySelector("h2");
-        var id = title.childNodes[0].textContent.trim();
-        slot.innerHTML = '<div class="chart-msg">loading…</div>';
-        loadHistoryChart(slot, id, rangeSelect.value);
-      });
-    });
+    rangeSelect.addEventListener("change", loadAllCharts);
 
-    function loadMetricsChart() {
-      var slot = document.getElementById("metrics-chart");
-      var metric = metricSelect.value;
-      var to = new Date();
-      var from = new Date(to.getTime() - 24 * 3600 * 1000);
+    function loadBox(box) {
+      var slot = box.querySelector(".chart-slot");
+      var id = box.getAttribute("data-entity-id");
+      var title = box.getAttribute("data-title") || id;
+      if (!slot || !id) return;
       slot.innerHTML = '<div class="chart-msg">loading…</div>';
-      var url = "/v1/metrics?metric=" + encodeURIComponent(metric) +
-        "&from=" + encodeURIComponent(from.toISOString()) +
-        "&to=" + encodeURIComponent(to.toISOString());
-      fetchJson(url)
-        .then(function (data) { renderChart(slot, data.series || [], metric); })
-        .catch(function () {
-          slot.innerHTML = '<div class="chart-msg">metrics unavailable</div>';
-        });
+      loadHistoryChart(slot, id, rangeSelect.value, title);
     }
 
-    document.getElementById("load-metrics").addEventListener("click", loadMetricsChart);
-    loadMetricsChart();
+    function loadAllCharts() {
+      charts.querySelectorAll(".chart-box").forEach(loadBox);
+    }
   }
 
   function updateStats(entities) {
-    var totalW = 0;
-    var count = 0;
-    entities.forEach(function (e) {
-      count += 1;
-      if ((e.unit === "W" || e.unit === "w") && e.value != null) totalW += e.value;
-    });
-    document.getElementById("total-power").textContent =
-      Math.round(totalW).toLocaleString();
-    document.getElementById("entity-count").textContent = String(count);
+    var byId = {};
+    entities.forEach(function (e) { byId[e.entity_id] = e; });
+    var power = byId[WHOLE_HOUSE_POWER_ID];
+    var energy = byId[WHOLE_HOUSE_ENERGY_ID];
+    var powerEl = document.getElementById("total-power");
+    var energyEl = document.getElementById("total-energy");
+    var countEl = document.getElementById("entity-count");
+
+    powerEl.textContent = (power && power.value != null)
+      ? Math.round(power.value).toLocaleString()
+      : "–";
+    energyEl.textContent = (energy && energy.value != null)
+      ? Number(energy.value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : "–";
+    countEl.textContent = String(entities.length);
   }
 
   // Minimal inline SVG line chart. series: [{ts, value}] (value numeric).
-  function renderChart(slot, series, ylabel) {
-    var pts = series.filter(function (p) { return typeof p.value === "number" && isFinite(p.value); });
+  // Points are positioned by timestamp so real gaps stay visible, and the line
+  // breaks rather than interpolating across missing intervals.
+  function renderChart(slot, series, ylabel, gapMs) {
+    var pts = (series || []).map(function (p) {
+      return { t: new Date(p.ts).getTime(), value: p.value };
+    }).filter(function (p) {
+      return typeof p.value === "number" && isFinite(p.value) && isFinite(p.t);
+    }).sort(function (a, b) { return a.t - b.t; });
+
     if (pts.length === 0) {
       slot.innerHTML = '<div class="chart-msg">No data for this range yet. ' +
         "History is recorded as entities report state.</div>";
       return;
     }
-    var W = 640, H = 220, L = 46, R = 12, T = 14, B = 30;
+
+    var W = 640, H = 220, L = 54, R = 14, T = 14, B = 30;
     var vals = pts.map(function (p) { return p.value; });
     var min = Math.min.apply(null, vals);
     var max = Math.max.apply(null, vals);
@@ -270,19 +289,42 @@
     var pad = (max - min) * 0.08;
     min -= pad; max += pad;
 
-    function x(i) { return pts.length === 1 ? L + (W - L - R) / 2 : L + i * (W - L - R) / (pts.length - 1); }
+    var minT = pts[0].t;
+    var maxT = pts[pts.length - 1].t;
+    var spanT = maxT - minT;
+    function x(p) {
+      if (pts.length === 1 || spanT <= 0) return L + (W - L - R) / 2;
+      return L + (p.t - minT) * (W - L - R) / spanT;
+    }
     function y(v) { return T + (H - T - B) * (1 - (v - min) / (max - min)); }
 
+    var gap = gapMs || 0;
+    function brokeBefore(i) {
+      return i > 0 && gap > 0 && (pts[i].t - pts[i - 1].t) > gap;
+    }
+    function brokeAfter(i) {
+      return i < pts.length - 1 && gap > 0 && (pts[i + 1].t - pts[i].t) > gap;
+    }
+
     var path = pts.map(function (p, i) {
-      return (i === 0 ? "M" : "L") + x(i).toFixed(1) + " " + y(p.value).toFixed(1);
+      return ((i === 0 || brokeBefore(i)) ? "M" : "L") +
+        x(p).toFixed(1) + " " + y(p.value).toFixed(1);
     }).join(" ");
 
-    function fmtTime(ts) {
-      var d = new Date(ts);
-      if (isNaN(d.getTime())) return String(ts);
-      var days = Math.round((Date.now() - d.getTime()) / 86400000);
+    function fmtNum(v) {
+      var abs = Math.abs(v);
+      if (abs >= 1000) return Math.round(v).toLocaleString();
+      if (abs >= 100) return String(Math.round(v));
+      return v.toFixed(1);
+    }
+
+    function fmtTime(t) {
+      var d = new Date(t);
       var hm = ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
-      return days >= 1 ? (d.getMonth() + 1) + "/" + d.getDate() + " " + hm : hm;
+      var md = (d.getMonth() + 1) + "/" + d.getDate();
+      if (spanT > 2 * 86400000) return md;
+      if (spanT > 86400000) return md + " " + hm;
+      return hm;
     }
 
     var svg = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(ylabel || "chart") + '">';
@@ -291,27 +333,36 @@
       var yy = y(v).toFixed(1);
       svg += '<line class="chart-axis" x1="' + L + '" y1="' + yy + '" x2="' + (W - R) + '" y2="' + yy + '"/>';
       svg += '<text class="chart-label" x="' + (L - 6) + '" y="' + (Number(yy) + 4) + '" text-anchor="end">' +
-        esc(Math.abs(v) >= 100 ? String(Math.round(v)) : v.toFixed(1)) + "</text>";
+        esc(fmtNum(v)) + "</text>";
     });
     svg += '<path class="chart-line" d="' + path + '"/>';
+    // Dots keep isolated points (e.g. a single fresh reading after a gap)
+    // visible and make sparse daily series easier to read.
+    pts.forEach(function (p, i) {
+      var showDot = pts.length <= 60 || i === 0 || i === pts.length - 1 ||
+        (brokeBefore(i) && brokeAfter(i));
+      if (showDot) {
+        svg += '<circle class="chart-dot" cx="' + x(p).toFixed(1) + '" cy="' + y(p.value).toFixed(1) + '" r="2.5"/>';
+      }
+    });
     // x labels: first, middle, last
     var idx = [0, Math.floor((pts.length - 1) / 2), pts.length - 1]
       .filter(function (v, i, a) { return a.indexOf(v) === i; });
     idx.forEach(function (i) {
-      svg += '<text class="chart-label" x="' + x(i).toFixed(1) + '" y="' + (H - 8) +
-        '" text-anchor="middle">' + esc(fmtTime(pts[i].ts)) + "</text>";
+      svg += '<text class="chart-label" x="' + x(pts[i]).toFixed(1) + '" y="' + (H - 8) +
+        '" text-anchor="middle">' + esc(fmtTime(pts[i].t)) + "</text>";
     });
     svg += "</svg>";
     slot.innerHTML = svg;
   }
 
-  function loadHistoryChart(slot, entityId, rangeKey) {
-    var range = RANGES[rangeKey] || RANGES["24h"];
+  function loadHistoryChart(slot, entityId, rangeKey, title) {
+    var range = RANGES[rangeKey] || RANGES["30d"];
     var url = "/v1/history/" + encodeURIComponent(entityId) +
       "?range=" + encodeURIComponent(rangeKey) +
       "&granularity=" + range.granularity;
     fetchJson(url)
-      .then(function (data) { renderChart(slot, data.series || [], entityId); })
+      .then(function (data) { renderChart(slot, data.series || [], title || entityId, range.gapMs); })
       .catch(function () {
         slot.innerHTML = '<div class="chart-msg">history unavailable for ' + esc(entityId) + "</div>";
       });

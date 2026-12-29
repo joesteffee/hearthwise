@@ -588,6 +588,44 @@ fn classify_fallback(value: &Value) -> &'static str {
     }
 }
 
+/// Decoded zwave-js CC 50 (Meter) metadata from the property key.
+///
+/// zwave-js encodes the meter scale in bits 8..15 and the rate type in the low
+/// byte: `0x010001` is Electric Consumption [kWh] (scale 0, rate 1), `0x010201`
+/// is Electric Consumption [W] (scale 2, rate 1), and so on. The topic payload
+/// itself carries no unit, so relying on the node name ("Power Meter") used to
+/// label every channel — voltage, current, kVar, kWh, and production — as W.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeterInfo {
+    unit: &'static str,
+    device_class: &'static str,
+    rate: &'static str,
+}
+
+fn zwave_meter_info(parsed: &ParsedTopic) -> Option<MeterInfo> {
+    if parsed.channel_id != 50 {
+        return None;
+    }
+    let key: u32 = parsed.property_key.as_deref()?.parse().ok()?;
+    let scale = (key >> 8) & 0xff;
+    let rate_type = key & 0xff;
+    let (unit, device_class) = match scale {
+        0 => ("kWh", "energy"),
+        2 => ("W", "power"),
+        4 => ("V", "voltage"),
+        5 => ("A", "current"),
+        7 => ("kVar", "reactive_power"),
+        8 => ("kVarh", "reactive_energy"),
+        _ => return None,
+    };
+    let rate = match rate_type {
+        1 => "Electric Consumption",
+        2 => "Electric Production",
+        _ => "Electric Consumption",
+    };
+    Some(MeterInfo { unit, device_class, rate })
+}
+
 /// Detect a unit from the topic's property/node/location haystack.
 fn detect_unit(hay: &str) -> Option<&'static str> {
     let h = hay.to_ascii_lowercase();
@@ -933,6 +971,15 @@ fn entity_id_for(domain: &str, parsed: &ParsedTopic) -> String {
     }
     parts.push(slugify(&parsed.node_name));
     parts.push(parsed.channel_id.to_string());
+    // CC 50 Meter is multi-endpoint (the ZW095 exposes root endpoint 0 plus one
+    // endpoint per clamp). Endpoint 0 keeps the historical id shape so existing
+    // pairings/automations stay stable; non-root endpoints get an explicit
+    // segment so clamp readings no longer overwrite the whole-house channels.
+    if parsed.channel_id == 50 {
+        if let Some(endpoint) = parsed.endpoint.filter(|endpoint| *endpoint != 0) {
+            parts.push(endpoint.to_string());
+        }
+    }
     if let Some(group) = parsed.group.as_deref() {
         parts.push(slugify(group));
     }
@@ -1031,15 +1078,21 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
         }
     };
 
-    // Unit + device_class for sensor-ish domains.
-    let unit = detect_unit(&hay);
+    // Unit + device_class for sensor-ish domains. CC 50 Meter property keys
+    // carry the authoritative scale; other topics fall back to name hints.
+    let meter_info = zwave_meter_info(parsed);
+    let unit = meter_info
+        .map(|info| info.unit)
+        .or_else(|| detect_unit(&hay));
     let unit_str = unit.map(|u| u.to_string());
 
     if domain == "sensor" {
         // An explicit command-class classification (e.g. 128 -> battery)
         // outranks the unit/name heuristic.
         if device_class.is_none() {
-            device_class = device_class_for_sensor(unit, &hay);
+            device_class = meter_info
+                .map(|info| info.device_class)
+                .or_else(|| device_class_for_sensor(unit, &hay));
         }
     }
 
@@ -1081,8 +1134,18 @@ pub fn entity_from_topic(parsed: &ParsedTopic, payload: &str, topic_full: &str) 
 
     // Layer 2: the zwave payload's `nodeName` is the friendly name; normalize
     // it (`_` -> space, title-case). Layer 3 (id derivation) applies when the
-    // payload carries no name.
-    let display_name = resolve_display_name(&id_slug, None, Some(&attr_node_name));
+    // payload carries no name. Meter channels append rate/unit (and clamp
+    // endpoint) so the twelve channels are distinguishable in pickers/charts.
+    let display_name = if let Some(info) = meter_info {
+        let clamp = match parsed.endpoint {
+            Some(endpoint) if endpoint > 0 => format!(" Clamp {endpoint}"),
+            _ => String::new(),
+        };
+        let discovered = format!("{attr_node_name}{clamp} {} {}", info.rate, info.unit);
+        resolve_display_name(&id_slug, None, Some(&discovered))
+    } else {
+        resolve_display_name(&id_slug, None, Some(&attr_node_name))
+    };
 
     let mut attributes = serde_json::json!({
         "raw": payload.text.clone(),
@@ -1674,6 +1737,62 @@ mod tests {
         assert_eq!(e.attributes["nodeName"].as_str(), Some("Power Meter"));
         assert_eq!(e.attributes["nodeLocation"].as_str(), Some("Garage"));
         assert_eq!(e.attributes["topic_path"].as_str(), Some("homeassistant/Garage/Power_Meter/50/0/value/66049"));
+    }
+
+    #[test]
+    fn meter_root_kwh_keeps_id_and_uses_kwh_unit() {
+        let topic = "homeassistant/Garage/Power_Meter/50/0/value/65537";
+        let p = parse_topic(topic, "homeassistant").unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1798576416317,"value":3868.509,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            topic,
+        );
+        assert_eq!(e.id, "sensor.garage_power_meter_50_value_65537");
+        assert_eq!(e.unit.as_deref(), Some("kWh"));
+        assert_eq!(e.attributes["device_class"].as_str(), Some("energy"));
+        assert_eq!(e.display_name, "Power Meter Electric Consumption kWh");
+    }
+
+    #[test]
+    fn meter_endpoint_gets_distinct_id_and_clamp_name() {
+        let topic = "homeassistant/Garage/Power_Meter/50/2/value/66049";
+        let p = parse_topic(topic, "homeassistant").unwrap();
+        let e = entity_from_topic(
+            &p,
+            r#"{"time":1798563820484,"value":316.049,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            topic,
+        );
+        assert_eq!(e.id, "sensor.garage_power_meter_50_2_value_66049");
+        assert_eq!(e.unit.as_deref(), Some("W"));
+        assert_eq!(e.attributes["device_class"].as_str(), Some("power"));
+        assert_eq!(e.display_name, "Power Meter Clamp 2 Electric Consumption W");
+    }
+
+    #[test]
+    fn meter_scales_distinguish_voltage_current_and_production() {
+        let voltage = "homeassistant/Garage/Power_Meter/50/0/value/66561";
+        let p = parse_topic(voltage, "homeassistant").unwrap();
+        let v = entity_from_topic(
+            &p,
+            r#"{"value":119.46,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            voltage,
+        );
+        assert_eq!(v.id, "sensor.garage_power_meter_50_value_66561");
+        assert_eq!(v.unit.as_deref(), Some("V"));
+        assert_eq!(v.attributes["device_class"].as_str(), Some("voltage"));
+
+        let production = "homeassistant/Garage/Power_Meter/50/0/value/65538";
+        let p = parse_topic(production, "homeassistant").unwrap();
+        let prod = entity_from_topic(
+            &p,
+            r#"{"value":8167.729,"nodeName":"Power Meter","nodeLocation":"Garage"}"#,
+            production,
+        );
+        assert_eq!(prod.id, "sensor.garage_power_meter_50_value_65538");
+        assert_eq!(prod.unit.as_deref(), Some("kWh"));
+        assert_eq!(prod.attributes["device_class"].as_str(), Some("energy"));
+        assert_eq!(prod.display_name, "Power Meter Electric Production kWh");
     }
 
     #[test]

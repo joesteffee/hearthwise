@@ -275,8 +275,12 @@ async fn energy_and_automations_pages_render() {
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
     assert!(html.contains(r#"data-page="energy""#));
-    assert!(html.contains("metrics-chart"));
+    assert!(html.contains("total-energy"));
+    assert!(html.contains("sensor.garage_power_meter_50_value_66049"));
+    assert!(html.contains("sensor.garage_power_meter_50_value_65537"));
+    assert!(html.contains(r#"<option value="30d" selected>"#));
     assert!(html.contains("entity-select"));
+    assert!(!html.contains("metrics-chart"));
 
     let r = client
         .get(url(addr, "/automations"))

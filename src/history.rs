@@ -47,12 +47,24 @@ impl HistoryRecorder {
     /// Record one change. Returns false when the value was skipped as a
     /// duplicate within [`SAME_VALUE_WINDOW`].
     pub fn record(&self, change: &StateChange) -> bool {
-        // Unavailable/unknown transitions are noise: the entity simply has no
-        // reading, and recording the absence would drown the real series.
-        if matches!(change.new, EntityState::Unknown | EntityState::Unavailable) {
+        let trimmed = change.value.trim();
+        let numeric = trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .is_some();
+
+        // Unavailable is an explicit absence of state. Unknown is also noise
+        // for switches/binary sensors, but numeric sensors keep their
+        // EntityState::Unknown while carrying the reading in attributes.value
+        // (e.g. all Z-Wave power/energy channels). Record those numbers.
+        if matches!(change.new, EntityState::Unavailable) {
             return false;
         }
-        if change.value.is_empty() || change.value == "unknown" || change.value == "unavailable" {
+        if matches!(change.new, EntityState::Unknown) && !numeric {
+            return false;
+        }
+        if trimmed.is_empty() || trimmed == "unknown" || trimmed == "unavailable" {
             return false;
         }
 
@@ -107,7 +119,13 @@ impl HistoryRecorder {
     /// `/v1/metrics` has real aggregates instead of an empty series.
     pub fn rollup_previous_hour(&self) -> anyhow::Result<usize> {
         let now = OffsetDateTime::now_utc();
-        let end = now.replace_minute(0).unwrap_or(now).replace_second(0).unwrap_or(now);
+        let end = now
+            .replace_minute(0)
+            .unwrap_or(now)
+            .replace_second(0)
+            .unwrap_or(now)
+            .replace_nanosecond(0)
+            .unwrap_or(now);
         let start = end - time::Duration::hours(1);
         let start_ts = start.format(&Rfc3339)?;
         let end_ts = end.format(&Rfc3339)?;
@@ -272,13 +290,24 @@ mod tests {
     }
 
     #[test]
-    fn skips_unknown_and_unavailable_states() {
+    fn records_numeric_unknown_but_skips_unavailable_and_text_unknown() {
         let (recorder, _entities) = harness();
-        let mut change = change(0.0, OffsetDateTime::now_utc());
-        change.new = EntityState::Unknown;
-        assert!(!recorder.record(&change));
-        change.new = EntityState::Unavailable;
-        assert!(!recorder.record(&change));
+        let now = OffsetDateTime::now_utc();
+
+        // Numeric sensor readings stay EntityState::Unknown by design; they
+        // must still enter history (the whole-house meter channels depend on it).
+        let mut numeric_unknown = change(1159.158, now);
+        numeric_unknown.new = EntityState::Unknown;
+        assert!(recorder.record(&numeric_unknown));
+
+        let mut unavailable = change(2.0, now + time::Duration::seconds(5));
+        unavailable.new = EntityState::Unavailable;
+        assert!(!recorder.record(&unavailable));
+
+        let mut text_unknown = change(3.0, now + time::Duration::seconds(10));
+        text_unknown.new = EntityState::Unknown;
+        text_unknown.value = "unknown".into();
+        assert!(!recorder.record(&text_unknown));
     }
 
     #[test]

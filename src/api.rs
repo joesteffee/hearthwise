@@ -241,9 +241,17 @@ async fn history_handler(
     if granularity != "raw" && granularity != "hour" && granularity != "day" {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"granularity must be raw|hour|day"}))).into_response();
     }
-    let rows = {
+    let (rows, rollups) = {
         let db = state.db.lock().unwrap();
-        db.query_history(&id, &from, &to).unwrap_or_default()
+        let rows = db.query_history(&id, &from, &to).unwrap_or_default();
+        let rollups = if granularity == "raw" {
+            Vec::new()
+        } else {
+            // Long-term per-entity hourly means survive raw pruning and can be
+            // pre-populated from an imported history (whole-house energy).
+            db.query_rollups(&id, "mean", &from, &to).unwrap_or_default()
+        };
+        (rows, rollups)
     };
     let mut series: Vec<Value> = Vec::new();
     match granularity.as_str() {
@@ -257,30 +265,78 @@ async fn history_handler(
             }
         }
         "hour" | "day" => {
-            let mut buckets: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
-            for row in rows {
-                if let Ok(v) = row.value.parse::<f64>() {
-                    let bucket = if granularity == "hour" {
-                        let mut parts = row.ts.split('T').collect::<Vec<&str>>();
-                        let date = parts.first().unwrap();
-                        let time = parts.get(1).map(|t| &t[..2.min(t.len())]).unwrap_or("00");
-                        format!("{date}T{time}:00:00Z")
-                    } else {
-                        let mut parts = row.ts.split('T').collect::<Vec<&str>>();
-                        let date = parts.first().unwrap();
-                        format!("{date}T00:00:00Z")
-                    };
-                    buckets.entry(bucket).or_default().push(v);
-                }
-            }
-            for (ts, vals) in buckets {
-                let avg = vals.iter().sum::<f64>() / vals.len() as f64;
-                series.push(json!({"ts": ts, "value": avg}));
+            for (ts, value) in aggregate_series(&rows, &rollups, &granularity) {
+                series.push(json!({"ts": ts, "value": value}));
             }
         }
         _ => unreachable!(),
     }
     Json(json!({"entity_id": id, "from": from, "to": to, "granularity": granularity, "series": series})).into_response()
+}
+
+fn hour_bucket(ts: &str) -> String {
+    if ts.len() >= 13 && ts.as_bytes().get(10) == Some(&b'T') {
+        format!("{}:00:00Z", &ts[..13])
+    } else {
+        ts.to_string()
+    }
+}
+
+fn day_bucket(ts: &str) -> String {
+    if ts.len() >= 10 {
+        format!("{}T00:00:00Z", &ts[..10])
+    } else {
+        ts.to_string()
+    }
+}
+
+/// Build hourly/daily numeric series from raw samples plus per-entity hourly
+/// rollup means. Raw buckets win when both exist; rollups fill hours whose raw
+/// rows have aged out (or were imported from Home Assistant).
+fn aggregate_series(
+    rows: &[crate::db::HistoryRow],
+    rollups: &[crate::db::RollupRow],
+    granularity: &str,
+) -> Vec<(String, f64)> {
+    let mut sums: std::collections::BTreeMap<String, (f64, usize)> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        if let Ok(value) = row.value.parse::<f64>() {
+            if !value.is_finite() {
+                continue;
+            }
+            let entry = sums.entry(hour_bucket(&row.ts)).or_insert((0.0, 0));
+            entry.0 += value;
+            entry.1 += 1;
+        }
+    }
+    let mut hourly: std::collections::BTreeMap<String, f64> = sums
+        .into_iter()
+        .map(|(ts, (sum, count))| (ts, sum / count as f64))
+        .collect();
+    for rollup in rollups {
+        if !rollup.value.is_finite() {
+            continue;
+        }
+        hourly
+            .entry(hour_bucket(&rollup.ts))
+            .or_insert(rollup.value);
+    }
+
+    if granularity == "hour" {
+        return hourly.into_iter().collect();
+    }
+
+    let mut days: std::collections::BTreeMap<String, (f64, usize)> =
+        std::collections::BTreeMap::new();
+    for (ts, value) in hourly {
+        let entry = days.entry(day_bucket(&ts)).or_insert((0.0, 0));
+        entry.0 += value;
+        entry.1 += 1;
+    }
+    days.into_iter()
+        .map(|(ts, (sum, count))| (ts, sum / count as f64))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -371,4 +427,38 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!("api listening on {listen}");
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+}
+
+#[cfg(test)]
+mod history_aggregate_tests {
+    use super::*;
+    use crate::db::{HistoryRow, RollupRow};
+
+    fn raw(ts: &str, value: &str) -> HistoryRow {
+        HistoryRow { ts: ts.into(), value: value.into(), unit: None }
+    }
+
+    fn rollup(ts: &str, value: f64) -> RollupRow {
+        RollupRow { ts: ts.into(), metric: "mean".into(), value }
+    }
+
+    #[test]
+    fn hourly_aggregation_prefers_raw_and_uses_rollups_for_missing_hours() {
+        let rows = vec![
+            raw("2026-12-11T20:05:00Z", "10"),
+            raw("2026-12-11T20:55:00Z", "20"),
+        ];
+        let rollups = vec![
+            rollup("2026-12-11T20:00:00Z", 99.0),
+            rollup("2026-12-11T21:00:00.351200364Z", 30.0),
+        ];
+        let hourly = aggregate_series(&rows, &rollups, "hour");
+        assert_eq!(hourly, vec![
+            ("2026-12-11T20:00:00Z".to_string(), 15.0),
+            ("2026-12-11T21:00:00Z".to_string(), 30.0),
+        ]);
+
+        let daily = aggregate_series(&rows, &rollups, "day");
+        assert_eq!(daily, vec![("2026-12-11T00:00:00Z".to_string(), 22.5)]);
+    }
 }

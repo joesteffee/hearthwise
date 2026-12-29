@@ -201,6 +201,7 @@ button:disabled { opacity: 0.6; cursor: wait; }
 .chart-msg { color: var(--muted); font-style: italic; padding: 0.6rem 0.2rem; }
 
 .chart-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+.chart-dot { fill: var(--accent); }
 .chart-axis { stroke: var(--border); stroke-width: 1; }
 .chart-label { fill: var(--muted); font-size: 11px; }
 

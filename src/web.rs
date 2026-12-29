@@ -532,43 +532,38 @@ fn energy_body() -> String {
     format!(
         r#"<h1>Energy</h1>
 <div class="stats">
-  <div class="stat"><span class="stat-value" id="total-power">–</span><span class="stat-label">W right now (summed from W-unit entities)</span></div>
+  <div class="stat"><span class="stat-value" id="total-power">–</span><span class="stat-label">W right now (whole house)</span></div>
+  <div class="stat"><span class="stat-value" id="total-energy">–</span><span class="stat-label">kWh total (whole house)</span></div>
   <div class="stat"><span class="stat-value" id="entity-count">–</span><span class="stat-label">entities known</span></div>
 </div>
 <div class="panel controls">
-  <label>Entity <select id="entity-select"><option value="">loading…</option></select></label>
+  <label>Add a chart <select id="entity-select"><option value="">loading…</option></select></label>
   <label>Range
     <select id="range-select">
       <option value="1h">1 h</option>
       <option value="6h">6 h</option>
-      <option value="24h" selected>24 h</option>
+      <option value="24h">24 h</option>
       <option value="7d">7 d</option>
-      <option value="30d">30 d</option>
+      <option value="30d" selected>30 d</option>
+      <option value="90d">90 d</option>
+      <option value="365d">1 y</option>
     </select>
   </label>
   <button id="add-chart" type="button">Add chart</button>
 </div>
-<div id="charts"></div>
-<section class="panel">
-  <h2>House metrics <span class="muted">(rollups, last 24 h)</span></h2>
-  <div class="controls">
-    <label>Metric
-      <select id="metric-select">
-        <option value="power_w" selected>power_w</option>
-        <option value="energy_kwh">energy_kwh</option>
-        <option value="energy_wh">energy_wh</option>
-        <option value="energy_production_kwh">energy_production_kwh</option>
-        <option value="envoy_w">envoy_w</option>
-      </select>
-    </label>
-    <button id="load-metrics" type="button">Reload</button>
+<div id="charts">
+  <div class="chart-box" data-entity-id="sensor.garage_power_meter_50_value_66049" data-title="Whole-house power (W)">
+    <h2>Whole-house power (W)</h2>
+    <div class="chart-slot"><div class="chart-msg">loading…</div></div>
   </div>
-  <div id="metrics-chart" class="chart-slot"><div class="chart-msg">loading…</div></div>
-</section>
-<p class="muted">Charts are drawn as inline SVG from <code>/v1/history</code> and <code>/v1/metrics</code>; no chart library is loaded.</p>"#
+  <div class="chart-box" data-entity-id="sensor.garage_power_meter_50_value_65537" data-title="Whole-house energy (kWh, cumulative)">
+    <h2>Whole-house energy (kWh, cumulative)</h2>
+    <div class="chart-slot"><div class="chart-msg">loading…</div></div>
+  </div>
+</div>
+<p class="muted">Charts are drawn as inline SVG from <code>/v1/history</code>; long ranges use hourly rollups, so history remains visible after raw samples age out. No chart library is loaded.</p>"#
     )
 }
-
 // ---------- automations ----------
 
 fn describe_trigger(trigger: &Trigger) -> String {

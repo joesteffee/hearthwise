@@ -51,17 +51,25 @@ impl std::fmt::Display for EntityPlatform {
 /// the rest of each word untouched so camelCase names ("LeftGarage") survive.
 pub fn title_case_words(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut capitalize = true;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            capitalize = true;
-            out.push(ch);
-        } else if capitalize {
-            out.extend(ch.to_uppercase());
-            capitalize = false;
-        } else {
-            out.push(ch);
+    for token in s.split_inclusive(char::is_whitespace) {
+        let word = token.trim_end_matches(char::is_whitespace);
+        let trailing = &token[word.len()..];
+        if word.is_empty() {
+            out.push_str(token);
+            continue;
         }
+        // Leave already-styled words alone (e.g. "kWh", "LeftGarage") so unit
+        // casing survives name normalization; title-case plain lowercase words.
+        if word.chars().any(|c| c.is_uppercase()) {
+            out.push_str(word);
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+        out.push_str(trailing);
     }
     out
 }
@@ -259,7 +267,11 @@ impl Entities {
 
     /// Insert or update an entity from an observed MQTT/module state.
     /// `platform` may be inferred; callers decide.
-    pub fn upsert(&self, entity: Entity) -> StateChange {
+    pub fn upsert(&self, mut entity: Entity) -> StateChange {
+        // Every accepted observation refreshes liveness, including numeric
+        // sensors whose EntityState stays Unknown (their reading lives in
+        // `attributes.value`).
+        entity.updated_at = now_iso();
         let mut changed = false;
         let mut old_state = EntityState::Unknown;
         {
@@ -590,6 +602,7 @@ mod tests {
         assert_eq!(title_case_words("garage laundry"), "Garage Laundry");
         assert_eq!(title_case_words("LeftGarage Door"), "LeftGarage Door");
         assert_eq!(title_case_words("master bedroom"), "Master Bedroom");
+        assert_eq!(title_case_words("Power Meter Consumption kWh"), "Power Meter Consumption kWh");
         assert_eq!(title_case_words(""), "");
     }
 }
