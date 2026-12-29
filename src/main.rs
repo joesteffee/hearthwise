@@ -89,11 +89,30 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     // Entity registry
     let entities = Arc::new(entities::Entities::new());
 
+    // History recorder: the registry is in-memory, so state is persisted here.
+    // Start it before MQTT so the retained whole-house meter readings at connect
+    // time are not missed. The yield lets its broadcast subscription attach.
+    let recorder = Arc::new(history::HistoryRecorder::new(
+        db.clone(),
+        entities.clone(),
+        config.history.raw_days,
+    ));
+    tokio::spawn({
+        let recorder = recorder.clone();
+        async move { recorder.spawn().await }
+    });
+    tokio::task::yield_now().await;
+
     // MQTT: command channel + publisher wiring
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     entities.set_publisher(mqtt::command_publisher(cmd_tx));
     let mqtt_config = config.mqtt.clone();
     let mqtt_entities = entities.clone();
+    tokio::spawn(async move {
+        if let Err(e) = mqtt::run(mqtt_config, mqtt_entities, cmd_rx).await {
+            tracing::error!("mqtt worker exited: {e:#}");
+        }
+    });
 
     // Built-in modules (power/solar/envoy) — register their entities
     for module in modules::enabled_modules(&config) {
@@ -127,26 +146,6 @@ async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         let scheduler = automations.clone();
         tokio::spawn(async move { scheduler.spawn_scheduler().await });
     }
-
-    // History recorder: the registry is in-memory, so state is persisted here.
-    let recorder = std::sync::Arc::new(history::HistoryRecorder::new(
-        db.clone(),
-        entities.clone(),
-        config.history.raw_days,
-    ));
-    tokio::spawn({
-        let recorder = recorder.clone();
-        async move { recorder.spawn().await }
-    });
-
-    // Start MQTT after the history recorder has subscribed, so the retained
-    // whole-house meter readings at connect time are not missed by history.
-    tokio::task::yield_now().await;
-    tokio::spawn(async move {
-        if let Err(e) = mqtt::run(mqtt_config, mqtt_entities, cmd_rx).await {
-            tracing::error!("mqtt worker exited: {e:#}");
-        }
-    });
 
     // HomeKit (optional)
     // Live status closure: accessories register asynchronously long after
