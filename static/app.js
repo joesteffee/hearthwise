@@ -13,11 +13,6 @@
 (function () {
   "use strict";
 
-  var page = document.body.getAttribute("data-page");
-  if (page === "dashboard") initDashboard();
-  else if (page === "energy") initEnergy();
-  else if (page === "automations") initAutomations();
-
   // ---------- shared helpers ----------
 
   function esc(s) {
@@ -394,4 +389,11 @@
     out.textContent = outcome + (res.detail ? " — " + res.detail : "");
     out.className = "run-result " + cls;
   }
+
+  // Run after all module-level config (RANGES, DOMAIN_ORDER, etc.) exists;
+  // initEnergy loads the default charts synchronously.
+  var page = document.body.getAttribute("data-page");
+  if (page === "dashboard") initDashboard();
+  else if (page === "energy") initEnergy();
+  else if (page === "automations") initAutomations();
 })();
