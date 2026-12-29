@@ -263,7 +263,7 @@
   // Minimal inline SVG line chart. series: [{ts, value}] (value numeric).
   // Points are positioned by timestamp so real gaps stay visible, and the line
   // breaks rather than interpolating across missing intervals.
-  function renderChart(slot, series, ylabel, gapMs) {
+  function renderChart(slot, series, ylabel, gapMs, granularity) {
     var pts = (series || []).map(function (p) {
       return { t: new Date(p.ts).getTime(), value: p.value };
     }).filter(function (p) {
@@ -315,6 +315,11 @@
 
     function fmtTime(t) {
       var d = new Date(t);
+      if (granularity === "day") {
+        // Day buckets are keyed by UTC date (YYYY-MM-DD), so format their
+        // date in UTC too; local conversion would shift labels back a day.
+        return (d.getUTCMonth() + 1) + "/" + d.getUTCDate();
+      }
       var hm = ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
       var md = (d.getMonth() + 1) + "/" + d.getDate();
       if (spanT > 2 * 86400000) return md;
@@ -357,7 +362,7 @@
       "?range=" + encodeURIComponent(rangeKey) +
       "&granularity=" + range.granularity;
     fetchJson(url)
-      .then(function (data) { renderChart(slot, data.series || [], title || entityId, range.gapMs); })
+      .then(function (data) { renderChart(slot, data.series || [], title || entityId, range.gapMs, range.granularity); })
       .catch(function () {
         slot.innerHTML = '<div class="chart-msg">history unavailable for ' + esc(entityId) + "</div>";
       });
